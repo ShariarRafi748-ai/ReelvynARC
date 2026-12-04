@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Build outputs
+dist/
+build/ReelvynARC/
+build/redist/
+release/
+backups/
+
+# App runtime data (local only)
+config/
+logs/
+cache/
+models/
+outputs/
+temp/
+temp_outputs/
+
+# Secrets
+.env*
+*.bin
+
+# OS
+.DS_Store
+Thumbs.db
