@@ -26,6 +26,14 @@ import zipfile
 from urllib.parse import quote, urlparse
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("PYTHONUTF8", "1")
+for _stream_name in ("stdout", "stderr"):
+    _st = getattr(sys, _stream_name, None)
+    if _st is not None and hasattr(_st, "reconfigure"):
+        try:
+            _st.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 import cv2
 import numpy as np
@@ -43,20 +51,33 @@ from arc_engine import (
     CHUNK_SEC,
     AcousticAccumulator,
     BatchSessionStore,
+    MiniLMSemanticScorer,
     analyze_clip_facecam_bounds,
     blend_gemini_scores,
+    build_chat_first_clip_bounds,
     canonical_source_id,
+    compute_acoustic_curve,
     compute_batches,
     detect_facecam_yunet,
     detect_facecams_yunet,
     discover_and_rank_candidates,
+    evaluate_peak_meaning,
     extract_youtube_video_id,
     fmt_hms,
+    generate_hook_title,
+    rerank_peaks_with_prompt,
     sample_segment_frames,
+    score_virality_v3,
     score_visual_frames,
     write_rich_ass,
 )
-from chat_peak_engine import analyze_chat_peaks, fetch_live_chat_replay
+from chat_peak_engine import (
+    analyze_chat_peaks,
+    detect_chat_peaks,
+    fetch_live_chat_replay,
+    fetch_youtube_comments_timestamps,
+    merge_comment_timestamps,
+)
 from config_store import ConfigStore, DEFAULT_SETTINGS
 from gdrive_client import (
     CancelledUpload,
@@ -71,9 +92,15 @@ from gdrive_client import (
     upload_file_to_sync_folder,
 )
 from gemini_client import GeminiError, analyze_candidates_gemini, list_compatible_models, test_connection
+from updater import (
+    check_github_release,
+    download_update_asset,
+    launch_installer_and_restart,
+    normalize_repo,
+)
 
 APP = "Reelvyn ARC"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 IS_WIN = os.name == "nt"
 SR, WIN = 16000, 0.5
 KEYWORDS = ["no way", "bro", "what", "oh my god", "omg", "let's go", "lets go",
@@ -139,19 +166,26 @@ def ensure_bundled_ffmpeg_on_path() -> None:
 STAGES = [
     (1, "Source validation", 3),
     (2, "Batch preparation", 6),
-    (3, "Audio analysis", 22),
-    (4, "Full-batch transcription", 48),
-    (5, "Contextual analysis", 56),
-    (6, "Visual frame analysis", 66),
-    (7, "Candidate discovery", 70),
-    (8, "Moment ranking", 74),
-    (9, "Segment retrieval", 80),
-    (10, "Caption generation", 83),
+    (3, "Fetching chat", 18),
+    (4, "Analysing chat", 25),
+    (5, "Finding peaks", 30),
+    (6, "Transcribing peaks", 56),
+    (7, "Contextual analysis", 62),
+    (8, "Visual frame analysis", 68),
+    (9, "Segment retrieval", 78),
+    (10, "Caption generation", 82),
     (11, "Video rendering", 97),
     (12, "Export", 99),
     (13, "Batch completion", 100),
 ]
 STAGE_MAP = {name: (num_id, pct_end) for num_id, name, pct_end in STAGES}
+# Legacy aliases kept for backwards-compatible helper calls
+STAGE_MAP.update({
+    "Audio analysis": (3, 18),
+    "Full-batch transcription": (6, 56),
+    "Candidate discovery": (5, 30),
+    "Moment ranking": (7, 62),
+})
 
 app = Flask(__name__)
 BASE = OUT = TEMP = MODELS = LOGS = CACHE = UPLOADS = ""
@@ -201,7 +235,8 @@ S = {
     "overall_pct": 0.0, "eta_sec": None,
     "batch_mode": False, "batch_num": 1, "total_batches": 1, "batch_range": "00:00:00–00:00:00", "batches": [],
     "clips_done": 0, "clips_target": 0, "cur_clip": "", "clip_pct": 0.0,
-    "log": [], "peaks": [], "cam": None, "cams": [], "cam_conf": 0.0, "cam_fallback": False, "cam_warning": "",
+    "log": [], "peaks": [], "peaks_rev": 0, "spare_candidates": [], "clip_prompt": "",
+    "cam": None, "cams": [], "cam_conf": 0.0, "cam_fallback": False, "cam_warning": "",
     "chat_status": "idle", "chat_message": "", "chat_peaks": [],
     "clips": [], "failed_clips": [],
     "export_summary": {"requested": 0, "succeeded": 0, "failed": 0},
@@ -213,6 +248,7 @@ S = {
     "metrics": {
         "analysis_sec": 0.0, "render_sec": 0.0, "avg_clip_sec": 0.0,
         "cpu_pct": 0.0, "peak_ram_mb": 0.0, "sys_ram_pct": 0.0, "encoder": "libx264",
+        "stage_timings": {},
     },
 }
 
@@ -238,15 +274,34 @@ class Cancelled(Exception):
     pass
 
 
+def _safe_print(msg: str) -> None:
+    """Prints text safely to stdout on Windows even under cp1252/charmap consoles or frozen GUI mode."""
+    st = getattr(sys, "stdout", None)
+    if st is None:
+        return
+    try:
+        print(msg, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(st, "encoding", None) or "utf-8"
+        safe = str(msg).encode(enc, errors="replace").decode(enc, errors="replace")
+        try:
+            print(safe, flush=True)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def log(msg: str):
+    msg = str(msg)
     with STATE_LOCK:
         S["log"].append(msg)
         if len(S["log"]) > 500:
             S["log"] = S["log"][-500:]
-    print(msg, flush=True)
+    _safe_print(msg)
     try:
         if LOGS:
-            with open(os.path.join(LOGS, "reelvyn.log"), "a", encoding="utf-8") as f:
+            with open(os.path.join(LOGS, "reelvyn.log"), "a", encoding="utf-8", errors="replace") as f:
                 f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
     except Exception:
         pass
@@ -255,6 +310,42 @@ def log(msg: str):
 def check_cancel():
     if S.get("cancel"):
         raise Cancelled()
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        if val is None:
+            return float(default)
+        s = str(val).strip()
+        if not s or s.upper() == "N/A":
+            return float(default)
+        f = float(s)
+        return f if math.isfinite(f) else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _parse_ytdlp_json(raw: bytes | str) -> dict:
+    txt = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+    for line in txt.splitlines():
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                pass
+    s_all = txt.strip()
+    idx = s_all.find("{")
+    if idx >= 0:
+        try:
+            obj = json.loads(s_all[idx:])
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    raise RuntimeError("Could not parse JSON output from video extractor.")
 
 
 def check_disk_space(min_bytes: int = MIN_FREE_DISK_BYTES):
@@ -564,16 +655,16 @@ def get_meta(src):
             low = emsg.lower()
             if "drm" in low:
                 raise RuntimeError("This video is DRM-protected and cannot be processed.")
-            if "private" in low or "sign in" in low or "members-only" in low or "age" in low:
+            if "private" in low or "sign in" in low or "members-only" in low or "age-restricted" in low or "confirm your age" in low:
                 raise RuntimeError("Video requires authentication, membership, or is private/restricted.")
             raise RuntimeError("Could not retrieve video metadata (unavailable/invalid URL/network): " + emsg[-220:])
-        j = json.loads(out)
+        j = _parse_ytdlp_json(out)
         actual_vid = str(j.get("id") or "").strip()
         if expected_vid and actual_vid and actual_vid != expected_vid:
             raise RuntimeError(
                 f"Extractor returned mismatched YouTube Video ID ({actual_vid} != {expected_vid}). Aborting safely."
             )
-        dur = float(j.get("duration") or 0.0)
+        dur = _safe_float(j.get("duration"), 0.0)
         is_live = bool(j.get("is_live"))
         if is_live and dur < 60.0:
             raise RuntimeError(
@@ -618,7 +709,7 @@ def get_meta(src):
 _STAGE_START_T = [0.0, 0]
 
 
-def set_stage(stage_name: str, done=0, total=0, unit="", sub_phase: str = ""):
+def set_stage(stage_name: str, done=0, total=0, unit="", sub_phase: str = "", display_name: str = ""):
     num_id, pct_end = STAGE_MAP.get(stage_name, (0, 0))
     prev_end = STAGES[num_id - 2][2] if num_id >= 2 else 0
     now = time.time()
@@ -636,7 +727,7 @@ def set_stage(stage_name: str, done=0, total=0, unit="", sub_phase: str = ""):
             eta = max(1, int(round((total - done) / rate)))
 
     S["stage_num"] = num_id
-    S["stage_name"] = stage_name
+    S["stage_name"] = display_name or stage_name
     S["phase"] = sub_phase or stage_name.lower().replace(" ", "_")
     S["progress"] = [done, total, unit]
     S["overall_pct"] = overall
@@ -950,6 +1041,393 @@ def transcribe_batch_checkpointed(
     return all_segs
 
 
+# ---------------- Chat-First 90s Peak Audio Slicing & Lightweight Acoustic Fallback ----------------
+def _resolve_audio_only_stream(src: str, audio_url_cache: dict, force_refresh: bool = False) -> dict | None:
+    if not is_url(src):
+        return None
+    cid = canonical_source_id(src)
+    if not force_refresh:
+        cached = audio_url_cache.get(cid)
+        if isinstance(cached, dict) and cached.get("url"):
+            return cached
+    try:
+        _, out, _ = capture(
+            [*ytdlp_cmd(), "--no-playlist", "-f", "wa[ext=webm]/ba[ext=webm]/ba[protocol^=m3u8]/wa/ba", "-j", src],
+            timeout=35,
+        )
+        info = _parse_ytdlp_json(out)
+        url = str(info.get("url") or "").strip()
+        if not url and info.get("requested_formats"):
+            url = str(info["requested_formats"][-1].get("url") or "").strip()
+        if url:
+            rec = {"url": url, "headers": info.get("http_headers") or {}}
+            audio_url_cache[cid] = rec
+            return rec
+    except Exception:
+        pass
+    return None
+
+
+def fetch_audio_slice_90s(src: str, start_s: float, end_s: float, out_wav: str, audio_url_cache: dict) -> bool:
+    """Retrieves ONLY the mono 16kHz audio slice [start_s, end_s] (e.g. 90s around a peak). Never downloads full video."""
+    dur_s = max(5.0, float(end_s) - float(start_s))
+    if not is_url(src):
+        cmd = [
+            "ffmpeg", "-y", "-v", "error", "-threads", "2",
+            "-ss", f"{start_s:.2f}", "-t", f"{dur_s:.2f}",
+            "-i", src, "-vn", "-ac", "1", "-ar", str(SR), out_wav,
+        ]
+        run(cmd, timeout=90)
+        return os.path.isfile(out_wav) and os.path.getsize(out_wav) > 4096
+
+    # Attempt 1: direct HTTP audio range seek (fastest: typically ~1-3s for 90s audio)
+    for attempt in range(2):
+        check_cancel()
+        st_info = _resolve_audio_only_stream(src, audio_url_cache, force_refresh=(attempt > 0))
+        if not st_info:
+            break
+        cmd = ["ffmpeg", "-y", "-v", "error", "-threads", "2"]
+        hdrs = "".join(f"{k}: {v}\r\n" for k, v in (st_info.get("headers") or {}).items())
+        if hdrs:
+            cmd += ["-headers", hdrs]
+        cmd += [
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3",
+            "-ss", f"{start_s:.2f}", "-t", f"{dur_s:.2f}",
+            "-i", st_info["url"], "-vn", "-ac", "1", "-ar", str(SR), out_wav,
+        ]
+        try:
+            run(cmd, timeout=60)
+            if os.path.isfile(out_wav) and os.path.getsize(out_wav) > 4096:
+                return True
+        except Cancelled:
+            raise
+        except Exception:
+            if os.path.isfile(out_wav):
+                try:
+                    os.remove(out_wav)
+                except OSError:
+                    pass
+
+    # Attempt 2 fallback: yt-dlp --download-sections audio-only -> ffmpeg WAV
+    ytdlp = ff_p = pump = None
+    try:
+        ytdlp = popen(
+            [*ytdlp_cmd(), "-q", "--no-playlist", "-f", "ba[ext=webm]/ba",
+             "--download-sections", f"*{start_s:.1f}-{end_s:.1f}", "-o", "-", src],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        ff_p = popen(
+            ["ffmpeg", "-y", "-v", "error", "-threads", "2", "-i", "pipe:0",
+             "-t", f"{dur_s:.2f}", "-vn", "-ac", "1", "-ar", str(SR), out_wav],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+        def _pump_slice():
+            try:
+                while True:
+                    b = ytdlp.stdout.read(65536)
+                    if not b:
+                        break
+                    NET["audio_payload"] += len(b)
+                    ff_p.stdin.write(b)
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                try:
+                    ff_p.stdin.close()
+                except Exception:
+                    pass
+
+        pump = threading.Thread(target=_pump_slice, daemon=True)
+        pump.start()
+        t0 = time.time()
+        while ff_p.poll() is None:
+            check_cancel()
+            if time.time() - t0 > 90:
+                kill_tree(ytdlp)
+                kill_tree(ff_p)
+                raise RuntimeError("90s audio slice retrieval timed out.")
+            time.sleep(0.15)
+        pump.join(timeout=3)
+        ytdlp.wait(timeout=5)
+        return os.path.isfile(out_wav) and os.path.getsize(out_wav) > 4096
+    finally:
+        if ytdlp:
+            kill_tree(ytdlp)
+            untrack(ytdlp)
+        if ff_p:
+            kill_tree(ff_p)
+            untrack(ff_p)
+
+
+def _load_whisper_model(model_name: str = "tiny.en"):
+    from faster_whisper import WhisperModel
+    w_id = model_name if model_name in ("tiny", "tiny.en", "base", "base.en") else "tiny.en"
+    w_src, w_local = _resolve_whisper_source(w_id)
+    tx_lang = "en" if w_id.endswith(".en") else None
+    log(f"  Loading faster-whisper '{w_id}' ({'bundled offline ' if w_local else ''}{'EN' if tx_lang else 'auto'} INT8 CPU, 90s peak-slice mode)...")
+    wm = WhisperModel(
+        w_src, device="cpu", compute_type="int8", cpu_threads=4,
+        download_root=MODELS, local_files_only=w_local,
+    )
+    return wm, w_id, tx_lang
+
+
+def transcribe_peak_slice(
+    src: str,
+    spike_t: float,
+    duration: float,
+    sess_dir: str,
+    canonical_id: str,
+    model_name: str,
+    wm,
+    tx_lang: str | None,
+    audio_url_cache: dict,
+    slice_pre: float = 60.0,
+    slice_post: float = 30.0,
+) -> tuple[list[dict], float, float, bool]:
+    """Downloads & transcribes ONLY [spike - 60s, spike + 30s], cached per (video_id, range, model)."""
+    sl_start = round(max(0.0, float(spike_t) - float(slice_pre)), 2)
+    sl_end = round(min(float(duration), float(spike_t) + float(slice_post)), 2)
+    if sl_end - sl_start < 15.0:
+        sl_end = round(min(float(duration), sl_start + 30.0), 2)
+        sl_start = round(max(0.0, sl_end - 90.0), 2)
+
+    w_id = model_name if model_name in ("tiny", "tiny.en", "base", "base.en") else "tiny.en"
+    cache_p = os.path.join(sess_dir, f"peak_tx_{int(round(sl_start))}_{int(round(sl_end))}_{w_id}.json")
+    if os.path.isfile(cache_p):
+        try:
+            with open(cache_p, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            if (
+                isinstance(cached, dict)
+                and cached.get("canonical_id") == canonical_id
+                and cached.get("model") == w_id
+                and isinstance(cached.get("segs"), list)
+            ):
+                return cached["segs"], float(cached.get("start", sl_start)), float(cached.get("end", sl_end)), True
+        except Exception:
+            pass
+
+    tmp_wav = os.path.join(TEMP, f"peak_slice_{uuid.uuid4().hex[:8]}.wav")
+    segs: list[dict] = []
+    try:
+        ok = fetch_audio_slice_90s(src, sl_start, sl_end, tmp_wav, audio_url_cache)
+        if not ok:
+            return [], sl_start, sl_end, False
+        check_cancel()
+        sgen, _ = wm.transcribe(
+            tmp_wav,
+            language=tx_lang,
+            beam_size=1,
+            best_of=1,
+            vad_filter=True,
+            vad_parameters=dict(min_silence_duration_ms=420),
+            word_timestamps=True,
+            condition_on_previous_text=False,
+        )
+        for s in sgen:
+            check_cancel()
+            if getattr(s, "no_speech_prob", 0.0) > 0.78 or getattr(s, "avg_logprob", 0.0) < -1.65:
+                continue
+            txt = (s.text or "").strip()
+            if not txt:
+                continue
+            words = []
+            for w in (getattr(s, "words", None) or []):
+                wt = (w.word or "").strip()
+                if wt and getattr(w, "probability", 1.0) >= 0.18:
+                    words.append({
+                        "start": round(sl_start + float(w.start), 2),
+                        "end": round(sl_start + float(w.end), 2),
+                        "word": wt,
+                    })
+            segs.append({
+                "start": round(sl_start + float(s.start), 2),
+                "end": round(sl_start + float(s.end), 2),
+                "text": txt,
+                "words": words,
+            })
+
+        tmp_ck = cache_p + f".{uuid.uuid4().hex[:5]}.tmp"
+        try:
+            with open(tmp_ck, "w", encoding="utf-8") as f:
+                json.dump({"canonical_id": canonical_id, "model": w_id, "start": sl_start, "end": sl_end, "segs": segs}, f)
+            os.replace(tmp_ck, cache_p)
+        except Exception:
+            if os.path.isfile(tmp_ck):
+                try:
+                    os.remove(tmp_ck)
+                except OSError:
+                    pass
+        return segs, sl_start, sl_end, False
+    finally:
+        if os.path.isfile(tmp_wav):
+            try:
+                os.remove(tmp_wav)
+            except OSError:
+                pass
+
+
+def scan_acoustic_peaks_lightweight(
+    src: str,
+    fetch_start: float,
+    fetch_end: float,
+    sess_dir: str,
+    batch_idx: int,
+    max_candidates: int = 16,
+) -> tuple[dict, list[dict]]:
+    """Lightweight fallback when Live Chat Replay is unavailable: streams 16kHz audio energy ONLY
+    (zero WAV chunk files, ZERO full-video Whisper transcription) to locate top acoustic spike centers."""
+    cid = canonical_source_id(src)
+    npz_path = os.path.join(sess_dir, f"audio_b{batch_idx}_lite.npz")
+    total_sec = max(1.0, float(fetch_end) - float(fetch_start))
+    feats = None
+
+    for cand_npz in (npz_path, os.path.join(sess_dir, f"audio_b{batch_idx}.npz")):
+        if os.path.isfile(cand_npz):
+            try:
+                loaded = np.load(cand_npz)
+                npz_cid = str(loaded["canonical_id"].item()) if "canonical_id" in loaded else ""
+                if npz_cid == cid and len(loaded["db"]) >= 8:
+                    feats = {k: loaded[k] for k in ("db", "speech", "excite", "flux", "centroid")}
+                    log(f"  Resumed cached lightweight acoustic curve ({len(feats['db']) * WIN:.0f}s).")
+                    break
+            except Exception:
+                feats = None
+
+    if feats is None:
+        acc = AcousticAccumulator()
+        last = [time.time()]
+        stalled = [False]
+        ytdlp = pump = proc = None
+        b0 = net_recv()
+
+        if is_url(src):
+            if fetch_start <= 1.0 and fetch_end >= (S.get("meta") or {}).get("duration", fetch_end) - 2.0:
+                ytdlp = popen(
+                    [*ytdlp_cmd(), "-q", "--no-playlist", "-f", "ba[ext=webm]/ba", "-o", "-", src],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                )
+            else:
+                ytdlp = popen(
+                    [*ytdlp_cmd(), "-q", "--no-playlist", "-f", "ba[ext=webm]/ba",
+                     "--download-sections", f"*{fetch_start:.1f}-{fetch_end:.1f}", "-o", "-", src],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                )
+            ff = ["ffmpeg", "-v", "error", "-threads", "2", "-i", "pipe:0",
+                  "-t", f"{total_sec:.2f}", "-vn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "-"]
+            proc = popen(ff, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+            def _pump_lite():
+                try:
+                    while True:
+                        b = ytdlp.stdout.read(65536)
+                        if not b:
+                            break
+                        NET["audio_payload"] += len(b)
+                        last[0] = time.time()
+                        proc.stdin.write(b)
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+
+            pump = threading.Thread(target=_pump_lite, daemon=True)
+            pump.start()
+        else:
+            ff = ["ffmpeg", "-v", "error", "-threads", "2", "-ss", f"{fetch_start:.2f}", "-t", f"{total_sec:.2f}",
+                  "-i", src, "-vn", "-ac", "1", "-ar", str(SR), "-f", "s16le", "-"]
+            proc = popen(ff, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        done_ev = threading.Event()
+
+        def _watch_lite():
+            while not done_ev.wait(5):
+                if time.time() - last[0] > STALL_SEC:
+                    stalled[0] = True
+                    kill_tree(ytdlp)
+                    kill_tree(proc)
+                    return
+
+        threading.Thread(target=_watch_lite, daemon=True).start()
+        read_sz = int(SR * WIN) * 2 * 120
+        try:
+            while True:
+                if S.get("cancel"):
+                    kill_tree(ytdlp)
+                    kill_tree(proc)
+                    raise Cancelled()
+                data = proc.stdout.read(read_sz)
+                if not data:
+                    break
+                last[0] = time.time()
+                acc.feed(data)
+                done_s = round(len(acc.dbs) * WIN)
+                set_stage("Finding peaks", min(done_s, round(total_sec)), round(total_sec), "sec audio", "discovery")
+            proc.wait()
+            if pump:
+                pump.join(timeout=5)
+            if ytdlp:
+                ytdlp.wait()
+        finally:
+            done_ev.set()
+            kill_tree(ytdlp)
+            kill_tree(proc)
+            untrack(proc)
+            if ytdlp:
+                untrack(ytdlp)
+
+        NET["audio_nic"] = nic_delta(b0)
+        check_cancel()
+        if stalled[0]:
+            raise RuntimeError(f"Fallback audio signal scan stalled for {STALL_SEC}s.")
+        if len(acc.dbs) < 6:
+            raise RuntimeError("Could not decode usable audio from source.")
+        feats = acc.arrays()
+        np.savez_compressed(npz_path, canonical_id=np.array(cid), **feats)
+
+    curve, _ = compute_acoustic_curve(feats, fetch_start)
+    cnt = len(curve)
+    if cnt == 0:
+        return feats, []
+    skip_head = min(15.0, max(0.0, total_sec * 0.05)) if fetch_start == 0 else 0.0
+    skip_tail = min(10.0, max(0.0, total_sec * 0.04)) if total_sec >= 90.0 else 3.0
+    nms_gap = max(22.0, min(90.0, total_sec / max(4, max_candidates)))
+    med_c = float(np.median(curve))
+    mad_c = max(1.0, 1.4826 * float(np.median(np.abs(curve - med_c))))
+
+    peaks: list[dict] = []
+    for idx in np.argsort(curve)[::-1]:
+        t = round(fetch_start + idx * WIN, 2)
+        if t < fetch_start + skip_head or t > fetch_end - skip_tail:
+            continue
+        if all(abs(t - p["t"]) >= nms_gap for p in peaks):
+            z_ac = round(max(0.5, (float(curve[idx]) - med_c) / mad_c), 2)
+            peaks.append({
+                "t": t,
+                "window_start": round(max(fetch_start, t - 15.0), 2),
+                "window_end": round(min(fetch_end, t + 10.0), 2),
+                "chat_score": 0.0,
+                "chat_pts": 0.0,
+                "distinct_reactors": 0,
+                "msg_count_win": 0,
+                "z_score": z_ac,
+                "spike_mult": 1.0,
+                "dominant_kind": "acoustic",
+                "reactions": [],
+                "comment_likes": 0,
+                "comment_boost": 0.0,
+                "origin": "acoustic",
+            })
+        if len(peaks) >= max_candidates:
+            break
+    return feats, peaks
+
+
 # ---------------- Safe Partial Segment Retrieval ----------------
 def media_duration(path):
     rc, out, _ = capture(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path], 60)
@@ -995,7 +1473,7 @@ def resolve_stream_formats(src: str, force_refresh: bool = False) -> list[dict]:
     txt = out.decode("utf-8", errors="ignore").strip()
     if not txt:
         raise RuntimeError(f"Could not resolve stream URLs: {err.decode(errors='ignore').strip()[-180:]}")
-    info = json.loads(txt.splitlines()[0])
+    info = _parse_ytdlp_json(out)
     actual_vid = str(info.get("id") or "").strip()
     if expected_vid and actual_vid and actual_vid != expected_vid:
         raise RuntimeError(f"Stream resolver returned mismatched Video ID ({actual_vid} != {expected_vid}).")
@@ -1026,11 +1504,11 @@ def probe_segment_sync(path: str) -> tuple[float, float, float, bool]:
     if not vs:
         return 0.0, 0.0, 0.0, False
     aus = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    v_st = max(0.0, float(vs.get("start_time") or 0.0))
-    v_dur = max(0.0, float(vs.get("duration") or 0.0))
+    v_st = max(0.0, _safe_float(vs.get("start_time"), 0.0))
+    v_dur = max(0.0, _safe_float(vs.get("duration"), 0.0))
     if aus:
-        a_st = max(0.0, float(aus.get("start_time") or 0.0))
-        a_dur = max(0.0, float(aus.get("duration") or 0.0))
+        a_st = max(0.0, _safe_float(aus.get("start_time"), 0.0))
+        a_dur = max(0.0, _safe_float(aus.get("duration"), 0.0))
         sync_offset = round(max(0.0, v_st, a_st), 3)
         usable_dur = max(0.0, min(v_st + v_dur, a_st + a_dur) - sync_offset)
         total_dur = max(v_dur, a_dur)
@@ -1570,10 +2048,20 @@ def prepare_watermark_png(
     lw = max(72, min(int(cw_out * 0.44), int(round(int(bcfg.get("logo_w", 270)) * sc))))
     ih, iw = img.shape[:2]
     lh = max(12, int(round(ih * (lw / max(1, iw)))))
-    resized = cv2.resize(img, (lw, lh), interpolation=cv2.INTER_AREA)
+    # Premultiplied-alpha downscale prevents dark edge fringes/halos around transparent logos
+    a_src = img[:, :, 3:4].astype(np.float32) / 255.0
+    pm_bgr = img[:, :, :3].astype(np.float32) * a_src
+    pm_bgr_r = cv2.resize(pm_bgr, (lw, lh), interpolation=cv2.INTER_AREA)
+    a_r = cv2.resize(a_src, (lw, lh), interpolation=cv2.INTER_AREA)
+    if a_r.ndim == 2:
+        a_r = a_r[:, :, None]
+    safe_a_r = np.where(a_r > 1e-4, a_r, 1.0)
+    bgr_r = np.where(a_r > (1.0 / 255.0), np.clip(pm_bgr_r / safe_a_r, 0.0, 255.0), 0.0)
+    a_u8 = np.where(a_r > (1.0 / 255.0), np.clip(a_r * 255.0, 0.0, 255.0), 0.0)
+    resized = np.concatenate([bgr_r, a_u8], axis=2).astype(np.uint8)
 
     op = max(0.15, min(1.0, float(bcfg.get("logo_opacity", 0.95))))
-    contrast = bool(bcfg.get("logo_contrast", True))
+    contrast = bool(bcfg.get("logo_contrast", False))
     pad = max(8, int(round(11 * sc))) if contrast else 0
     out_w, out_h = lw + 2 * pad, lh + 2 * pad
 
@@ -1601,7 +2089,7 @@ def prepare_watermark_png(
 
     os.makedirs(MASKS_DIR or TEMP, exist_ok=True)
     mtime = int(os.path.getmtime(src_path) * 1000)
-    key = f"{os.path.basename(src_path)}_{mtime}_{lw}_{op:.2f}_{int(contrast)}_{cw_out}x{ch_out}"
+    key = f"{os.path.basename(src_path)}_{mtime}_{lw}_{op:.2f}_{int(contrast)}_{cw_out}x{ch_out}_pm2"
     wm_hash = re.sub(r"[^A-Za-z0-9_.-]+", "_", key)
     wm_path = os.path.join(MASKS_DIR or TEMP, f"wm_{wm_hash}.png")
     if not os.path.isfile(wm_path):
@@ -2162,9 +2650,20 @@ def render_preview(p, cam, opts, logo, state, streamer_name="", branding_cfg=Non
     return out
 
 
+_WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+})
+
+
 def slug(s):
     s = re.sub(r"[^A-Za-z0-9]+", "-", s or "").strip("-")[:28]
-    return s or "video"
+    if not s:
+        return "video"
+    if s.upper() in _WIN_RESERVED_NAMES:
+        return "_" + s
+    return s
 
 
 def unique(path):
@@ -2266,6 +2765,7 @@ def _execute_render_stage(sel_ids: set[int], cam, captions: bool, credit: str, m
                           branding_cfg: dict | None = None, is_retry: bool = False):
     """Executes Stages 10–13 (Caption generation, Video rendering, Export, Batch completion)
     with explicit failure tracking, verified disk export counts, retry support, and post-render cleanup."""
+    check_disk_space(300 * 1024 * 1024)
     t_render_0 = time.time()
     o = norm_opts(opts)
     bcfg = dict(branding_cfg or (CFG_STORE.load()["branding"] if CFG_STORE else DEFAULT_SETTINGS["branding"]))
@@ -2433,7 +2933,25 @@ def _execute_render_stage(sel_ids: set[int], cam, captions: bool, credit: str, m
             if sl:
                 write_srt(sl, out_path[:-4] + ".srt")
                 srt_file = os.path.basename(out_path[:-4] + ".srt")
-        register_output(name, srt_name=srt_file)
+        register_output(
+            name,
+            srt_name=srt_file,
+            clip_meta={
+                "score": round(float(p.get("score", 0.0)), 1),
+                "hook_title": str(p.get("hook_title") or ""),
+                "category": str(p.get("category") or "Highlight"),
+                "reason": str(p.get("reason") or ""),
+                "snippet": str(p.get("snippet") or ""),
+                "dur": round(float(dur), 1),
+                "start": round(float(p.get("start", c_start)), 1),
+                "end": round(float(p.get("end", c_start + dur)), 1),
+                "hook_score": int(p.get("hook_score") or 0),
+                "flow_score": int(p.get("flow_score") or 0),
+                "value_score": int(p.get("value_score") or 0),
+                "energy_score": int(p.get("energy_score") or 0),
+                "chat_score": round(float(p.get("chat_score") or 0.0), 1),
+            },
+        )
         _mark_render_active(name, False)
 
         with done_lock:
@@ -2623,17 +3141,139 @@ def _apply_cancelled_state(sess_state: dict | None, source: str, msg: str) -> No
     log(msg)
 
 
+def _evaluate_candidate_slice(
+    source: str,
+    pk: dict,
+    duration: float,
+    b_start: float,
+    b_end: float,
+    target_len: float,
+    sess_dir: str,
+    cid: str,
+    whisper_model: str,
+    wm,
+    tx_lang: str | None,
+    minilm,
+    audio_url_cache: dict,
+    ac_curve=None,
+    audio_offset: float = 0.0,
+) -> tuple[dict, bool, str, bool]:
+    """Steps 4, 5, 6, 7 for ONE candidate peak: downloads & transcribes ONLY [spike-60s, spike+30s],
+    builds sentence-aligned SETUP->PEAK->PAYOFF bounds, checks content meaning, and computes Virality Score."""
+    spike_t = float(pk["t"])
+    slice_segs, _, _, was_cached = transcribe_peak_slice(
+        source, spike_t, duration, sess_dir, cid, whisper_model, wm, tx_lang, audio_url_cache,
+    )
+    is_chat = (pk.get("origin") == "live_chat")
+    c_s, c_e, event_t = build_chat_first_clip_bounds(
+        spike_t, target_len, slice_segs, b_start, b_end, is_chat_spike=is_chat,
+    )
+    meaning = evaluate_peak_meaning(slice_segs, c_s, c_e, minilm=minilm)
+    ac_sl = None
+    if ac_curve is not None and len(ac_curve) > 0:
+        i0 = max(0, int((c_s - audio_offset) / WIN))
+        i1 = min(len(ac_curve), max(i0 + 1, int((c_e - audio_offset) / WIN)))
+        ac_sl = ac_curve[i0:i1]
+    clip_segs = [s for s in slice_segs if float(s["end"]) > c_s and float(s["start"]) < c_e]
+    vir = score_virality_v3(clip_segs, c_s, c_e, pk, meaning, ac_slice=ac_sl)
+    full_txt = " ".join(str(s.get("text") or "").strip() for s in clip_segs).strip()
+    snippet = full_txt[:96] + ("..." if len(full_txt) > 96 else "")
+
+    cand = {
+        "t": round(event_t, 2),
+        "center": round(event_t, 2),
+        "start": c_s,
+        "end": c_e,
+        "dur": round(c_e - c_s, 2),
+        "score": vir["score"],
+        "base_score": vir["score"],
+        "pre_visual_score": vir["score"],
+        "audio_pts": vir["audio_pts"],
+        "context_pts": vir["context_pts"],
+        "visual_pts": 0.0,
+        "complete_pts": vir["complete_pts"],
+        "chat_pts": float(pk.get("chat_pts", 0.0)),
+        "chat_score": float(pk.get("chat_score", 0.0)),
+        "distinct_reactors": int(pk.get("distinct_reactors", 0)),
+        "z_score": float(pk.get("z_score", 0.0)),
+        "spike_mult": float(pk.get("spike_mult", 1.0)),
+        "comment_likes": int(pk.get("comment_likes", 0)),
+        "comment_boost": float(pk.get("comment_boost", 0.0)),
+        "chat_peak_t": round(spike_t, 2) if is_chat else None,
+        "chat_reactions": list(pk.get("reactions") or [])[:4],
+        "category": meaning.get("category", "Highlight"),
+        "hook_title": meaning.get("hook_title", "") or generate_hook_title(full_txt),
+        "reason": vir["reason"],
+        "hook_score": vir["hook_score"],
+        "flow_score": vir["flow_score"],
+        "value_score": vir["value_score"],
+        "energy_score": vir["energy_score"],
+        "origin": pk.get("origin", "live_chat"),
+        "coherence_mult": 1.0,
+        "coherence_cap": 99.0,
+        "snippet": snippet,
+        "text": full_txt,
+        "seg": "",
+        "off": 0.0,
+        "tmp": False,
+        "segs": clip_segs,
+        "hits": int(pk.get("distinct_reactors", 0)),
+    }
+    return cand, bool(meaning["passed"]), str(meaning.get("reject_reason") or ""), was_cached
+
+
+def _to_pub_peak_entry(c: dict, rank_i: int) -> dict:
+    return {
+        "i": rank_i,
+        "t": c["t"],
+        "center": c["center"],
+        "start": c["start"],
+        "end": c["end"],
+        "dur": c["dur"],
+        "score": c["score"],
+        "base_score": c.get("base_score", c["score"]),
+        "prompt_score": c.get("prompt_score"),
+        "audio_pts": c["audio_pts"],
+        "context_pts": c["context_pts"],
+        "visual_pts": c.get("visual_pts", 0.0),
+        "complete_pts": c["complete_pts"],
+        "chat_pts": c.get("chat_pts", 0.0),
+        "chat_score": c.get("chat_score", 0.0),
+        "distinct_reactors": c.get("distinct_reactors", 0),
+        "z_score": c.get("z_score", 0.0),
+        "spike_mult": c.get("spike_mult", 1.0),
+        "comment_likes": c.get("comment_likes", 0),
+        "chat_peak_t": c.get("chat_peak_t"),
+        "chat_reactions": c.get("chat_reactions", []),
+        "category": c.get("category", "Highlight"),
+        "hook_title": c.get("hook_title", ""),
+        "reason": c.get("reason", ""),
+        "hook_score": int(c.get("hook_score", 0) or 0),
+        "flow_score": int(c.get("flow_score", 0) or 0),
+        "value_score": int(c.get("value_score", 0) or 0),
+        "energy_score": int(c.get("energy_score", 0) or 0),
+        "origin": c.get("origin", "live_chat"),
+        "snippet": c.get("snippet", ""),
+        "seg": c.get("seg", ""),
+        "off": c.get("off", 0.0),
+        "tmp": c.get("tmp", False),
+        "segs": c.get("segs", []),
+        "hits": c.get("hits", 0),
+    }
+
+
 def job_analyze(
     source, top, ln, min_score, whisper_model, batch_idx, auto_make, render_cfg, resume_flag, job,
-    chat_cfg=None, multi_cam_auto=None,
+    chat_cfg=None, multi_cam_auto=None, clip_prompt="",
 ):
     global DB, SP, AUDIO_OFFSET
     mon = ResourceMonitor()
     mon.start()
     sess_state = None
     b_num = batch_idx or 1
+    timings: dict[str, float] = {}
+    t_an_0 = time.time()
     try:
-        t_an_0 = time.time()
         all_cfg = CFG_STORE.load() if CFG_STORE else copy.deepcopy(DEFAULT_SETTINGS)
         ai_cfg = all_cfg["ai"]
         ai_mode = ai_cfg.get("ai_mode", "local")
@@ -2643,12 +3283,13 @@ def job_analyze(
         ef_chat = dict(all_cfg.get("chat") or DEFAULT_SETTINGS["chat"])
         if isinstance(chat_cfg, dict):
             ef_chat.update({k: v for k, v in chat_cfg.items() if v is not None})
-        chat_enabled = bool(ef_chat.get("enabled", False))
+        chat_enabled = bool(ef_chat.get("enabled", True))
         chat_win_sec = max(5, min(60, int(ef_chat.get("pre_peak_window_sec", 20) or 20)))
         chat_sens = ef_chat.get("sensitivity", "medium")
         if chat_sens not in ("low", "medium", "high"):
             chat_sens = "medium"
         use_multi_cam = bool(all_cfg.get("layout", {}).get("multi_facecam_auto", True)) if multi_cam_auto is None else bool(multi_cam_auto)
+        prompt_str = str(clip_prompt or "").strip()[:200]
 
         with STATE_LOCK:
             if S.get("job") != job:
@@ -2656,7 +3297,8 @@ def job_analyze(
             S.update(
                 state="running", phase="metadata", stage_num=0, stage_name="Starting",
                 overall_pct=0.0, eta_sec=None, progress=[0, 0, ""],
-                log=[] if not resume_flag else S["log"], peaks=[],
+                log=[] if not resume_flag else S["log"],
+                peaks=[], peaks_rev=0, spare_candidates=[], clip_prompt=prompt_str,
                 cam=None, cams=[], cam_conf=0.0, cam_fallback=False, cam_warning="",
                 chat_status="disabled" if not chat_enabled else "idle",
                 chat_message="", chat_peaks=[],
@@ -2672,7 +3314,10 @@ def job_analyze(
                     batch_range="00:00:00–00:00:00", batches=[],
                     session_id="", _last_render_args=None,
                 )
-            S["metrics"].update(analysis_sec=0.0, render_sec=0.0, avg_clip_sec=0.0, cpu_pct=0.0, peak_ram_mb=0.0, sys_ram_pct=0.0)
+            S["metrics"].update(
+                analysis_sec=0.0, render_sec=0.0, avg_clip_sec=0.0,
+                cpu_pct=0.0, peak_ram_mb=0.0, sys_ram_pct=0.0, stage_timings={},
+            )
         NET.update(metadata_nic=None, audio_payload=0, audio_nic=None, segments_nic=None, segment_files=0)
         work = work_dir()
         if not resume_flag:
@@ -2691,6 +3336,7 @@ def job_analyze(
             )
 
         # 1. Source validation
+        t_step = time.time()
         set_stage("Source validation", 0, 1, "source", "metadata")
         check_disk_space()
         meta = get_meta(source)
@@ -2699,9 +3345,10 @@ def job_analyze(
         S["meta"] = meta
         S["video_id"] = meta.get("video_id", "")
         set_stage("Source validation", 1, 1, "source", "metadata")
-        log(f"[{APP}] Source: {meta['title']} ({meta['duration'] / 60:.1f} min, {meta['site']}, id={meta.get('video_id', '-')})")
+        timings["metadata_sec"] = round(time.time() - t_step, 2)
+        log(f"[{APP}] Source: {meta['title']} ({meta['duration'] / 60:.1f} min, {meta['site']}, id={meta.get('video_id', '-')}) [{timings['metadata_sec']:.1f}s]")
 
-        # 2. Batch preparation (strict 15-hour activation threshold)
+        # 2. Batch preparation
         set_stage("Batch preparation", 0, 1, "batch", "batch_prep")
         sess_state = STORE.init_or_resume(source, meta, resume=resume_flag)
         S["session_id"] = sess_state["session_id"]
@@ -2720,94 +3367,187 @@ def job_analyze(
         fetch_start = max(0.0, b_start - (BATCH_OVERLAP_SEC if (batch_mode and b_num > 1) else 0.0))
         AUDIO_OFFSET = fetch_start
         sess_dir = STORE.session_dir(source)
+        cid = canonical_source_id(source)
         set_stage("Batch preparation", 1, 1, "batch", "batch_prep")
-        if batch_mode:
-            log(f"Starting {b_obj['label']} (Batch {b_num} of {sess_state['total_batches']}, target up to {top} clips)...")
-        else:
-            log(f"Processing single full-video job ({fmt_hms(meta['duration'])}, target up to {top} clips — under 15h threshold)...")
+        log(f"Chat-First Pipeline ({fmt_hms(meta['duration'])}, target {top} clip(s) — transcribing ONLY 90s peak slices)...")
 
-        # 3. Audio analysis
-        set_stage("Audio analysis", 0, round(b_end - fetch_start), "sec audio", "audio")
-        log("Stage 3/13: Streaming audio & analyzing voice energy, laughter/flux, and pitch shifts...")
-        feats, chunks = stream_batch_audio(source, fetch_start, b_end, sess_dir, b_num)
-        DB, SP = feats["db"], feats["speech"]
+        # STEP 1 & STEP 3 (Parallel): Fetch Live Chat Replay (no video/audio) + YouTube Comment Timestamps
+        t_step = time.time()
+        yt_vid = meta.get("video_id") or extract_youtube_video_id(source) or ""
+        is_yt = bool(is_url(source) and yt_vid)
+        chat_dl = {"status": "disabled" if not chat_enabled else "unavailable", "messages": [], "status_message": ""}
+        comment_ts: list[dict] = []
 
-        # 4. Full-batch transcription
-        set_stage("Full-batch transcription", 0, max(1, len(chunks)), "chunks", "transcript")
-        log("Stage 4/13: Running English speech transcription (faster-whisper INT8, word timestamps)...")
-        transcript = transcribe_batch_checkpointed(
-            chunks, sess_dir, b_num, model_name=whisper_model, canonical_id=canonical_source_id(source)
-        )
-        log(f"  Transcribed {len(transcript)} speech segment(s).")
+        if is_yt:
+            set_stage("Fetching chat", 0, 1, "messages", "chat", display_name="Fetching chat")
+            if chat_enabled:
+                S["chat_status"] = "loading"
+                S["chat_message"] = "Fetching chat replay... 0 messages"
+            log("Stage 3: Fetching Live Chat Replay & scanning top comment timestamps in parallel (no video/audio yet)...")
 
-        # 4b. Optional YouTube Live Chat Replay peak detection (strictly isolated & bound to Video ID + Job ID)
-        chat_peaks_list: list[dict] = []
-        if chat_enabled:
-            if is_url(source) and extract_youtube_video_id(source):
+            def _on_chat_prog(n_msg: int):
                 if S.get("job") == job:
-                    S["chat_status"] = "loading"
-                    S["chat_message"] = "Checking/retrieving YouTube Live Chat Replay..."
-                log("Stage 4b/13: Checking YouTube Live Chat Replay for viewer reaction spikes...")
-                chat_dl = fetch_live_chat_replay(
-                    src=source,
-                    canonical_id=canonical_source_id(source),
-                    video_id=meta.get("video_id") or extract_youtube_video_id(source) or "",
+                    S["chat_message"] = f"Fetching chat replay... {n_msg:,} messages"
+                    S["progress"] = [n_msg, 0, "msgs"]
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as io_pool:
+                fut_chat = io_pool.submit(
+                    fetch_live_chat_replay,
+                    src=source, canonical_id=cid, video_id=yt_vid,
                     has_live_chat=bool(meta.get("has_live_chat", False)),
-                    sess_dir=sess_dir,
-                    ytdlp_cmd_fn=ytdlp_cmd,
-                    popen_fn=popen,
-                    kill_tree_fn=kill_tree,
-                    untrack_fn=untrack,
-                    check_cancel_fn=check_cancel,
+                    sess_dir=sess_dir, ytdlp_cmd_fn=ytdlp_cmd, popen_fn=popen,
+                    kill_tree_fn=kill_tree, untrack_fn=untrack, check_cancel_fn=check_cancel,
+                    log_fn=log, progress_cb=_on_chat_prog,
+                ) if chat_enabled else None
+                fut_cmts = io_pool.submit(
+                    fetch_youtube_comments_timestamps,
+                    src=source, canonical_id=cid, video_id=yt_vid, duration=meta["duration"],
+                    sess_dir=sess_dir, ytdlp_cmd_fn=ytdlp_cmd, popen_fn=popen,
+                    kill_tree_fn=kill_tree, untrack_fn=untrack, check_cancel_fn=check_cancel,
                     log_fn=log,
                 )
+                if fut_chat is not None:
+                    chat_dl = fut_chat.result()
+                comment_ts = fut_cmts.result()
+        else:
+            S["chat_status"] = "unavailable"
+            S["chat_message"] = "Local file — using lightweight audio spike scan (no full-video transcription)."
+        check_cancel()
+        set_stage("Fetching chat", 1, 1, "messages", "chat")
+        timings["chat_comments_sec"] = round(time.time() - t_step, 2)
+
+        # STEP 2: Chat Analysis in 10s sliding windows (distinct reactors, noise filters, median+MAD, Q&A filter)
+        t_step = time.time()
+        set_stage("Analysing chat", 0, 1, "windows", "chat", display_name="Analysing chat")
+        cand_peaks: list[dict] = []
+        if chat_dl.get("status") == "ok" and chat_dl.get("messages"):
+            chat_an = detect_chat_peaks(
+                chat_dl["messages"], batch_start=b_start, batch_end=b_end,
+                window_sec=10, sensitivity=chat_sens, max_peaks=max(top + 10, 24),
+            )
+            cand_peaks = merge_comment_timestamps(chat_an.get("peaks") or [], comment_ts, b_start, b_end)
+            S["chat_status"] = chat_an.get("status", "analyzed")
+            S["chat_message"] = chat_an.get("status_message", "")
+        else:
+            if chat_enabled and is_yt:
+                S["chat_status"] = chat_dl.get("status", "unavailable")
+                S["chat_message"] = chat_dl.get("status_message", "Live Chat Replay unavailable — using fallback peaks.")
+            cand_peaks = merge_comment_timestamps([], comment_ts, b_start, b_end)
+        set_stage("Analysing chat", 1, 1, "windows", "chat")
+        timings["chat_analysis_sec"] = round(time.time() - t_step, 2)
+
+        # Lightweight acoustic fallback ONLY if no usable chat+comment peaks (NEVER runs full-video Whisper!)
+        feats = None
+        ac_curve = None
+        if len(cand_peaks) < max(2, top):
+            t_fb = time.time()
+            set_stage("Finding peaks", 0, round(b_end - fetch_start), "sec audio", "discovery", display_name="Finding peaks")
+            log("  Chat peaks absent or sparse — running lightweight audio spike scan (zero full-video transcription)...")
+            feats, ac_peaks = scan_acoustic_peaks_lightweight(source, fetch_start, b_end, sess_dir, b_num, max_candidates=max(top + 8, 16))
+            DB, SP = feats["db"], feats["speech"]
+            ac_curve, _ = compute_acoustic_curve(feats, fetch_start)
+            for ap in ac_peaks:
+                if all(abs(ap["t"] - ep["t"]) >= 35.0 for ep in cand_peaks):
+                    cand_peaks.append(ap)
+            timings["fallback_audio_sec"] = round(time.time() - t_fb, 2)
+
+        S["chat_peaks"] = list(cand_peaks)
+        set_stage("Finding peaks", len(cand_peaks), max(1, len(cand_peaks)), "peaks", "discovery", display_name="Finding peaks")
+        log(f"Stage 4/5: Found {len(cand_peaks)} candidate peak(s) in {timings['chat_comments_sec'] + timings['chat_analysis_sec']:.1f}s "
+            f"(chat={chat_dl.get('message_count', 0):,}, comments={len(comment_ts)}).")
+        if not cand_peaks:
+            raise RuntimeError("No chat, comment, or audio reaction peaks found in this video.")
+
+        # Exclude regions already exported in earlier batches
+        prior = sess_state.get("selected_moments", [])
+        filtered_cands = [
+            pk for pk in cand_peaks
+            if all(abs(float(pk["t"]) - float(pm.get("center", -9999))) >= float(ln) * 0.70 for pm in prior)
+        ] or list(cand_peaks)
+
+        # STEP 4, 5, 6, 7: Transcribe ONLY 90s slices around top ranked peaks + stream results live into UI
+        t_tx0 = time.time()
+        eval_cap = min(len(filtered_cands), (max(top + 5, 8) if prompt_str else (top + 6)))
+        eval_list = filtered_cands[:eval_cap]
+        unconsumed_spares = filtered_cands[eval_cap:]
+        audio_url_cache: dict = {}
+
+        wm, w_id, tx_lang = _load_whisper_model(whisper_model)
+        minilm = MiniLMSemanticScorer(MODELS)
+        if not minilm.load():
+            minilm = None
+
+        accepted: list[dict] = []
+        rejected_reserve: list[dict] = []
+        try:
+            for idx_e, pk in enumerate(eval_list, 1):
                 check_cancel()
-                if S.get("job") != job:
-                    raise Cancelled()
-                if chat_dl.get("status") == "ok" and chat_dl.get("messages"):
-                    chat_an = analyze_chat_peaks(
-                        chat_dl["messages"],
-                        batch_start=b_start,
-                        batch_end=b_end,
-                        window_sec=chat_win_sec,
-                        sensitivity=chat_sens,
-                    )
-                    chat_peaks_list = list(chat_an.get("peaks") or [])
-                    S["chat_status"] = chat_an.get("status", "low_activity")
-                    S["chat_message"] = chat_an.get("status_message", "")
-                    S["chat_peaks"] = chat_peaks_list
-                    log(f"  {S['chat_message']}")
+                t_one = time.time()
+                tgt_disp = max(top, len(accepted) + 1)
+                set_stage(
+                    "Transcribing peaks", idx_e - 1, max(1, min(len(eval_list), top if not prompt_str else len(eval_list))),
+                    "peaks", "transcript",
+                    display_name=f"Transcribing peak {idx_e}/{min(len(eval_list), top + (3 if rejected_reserve else 0))}",
+                )
+                cand_item, passed, rej_rsn, was_cached = _evaluate_candidate_slice(
+                    source=source, pk=pk, duration=meta["duration"],
+                    b_start=b_start, b_end=b_end, target_len=float(ln),
+                    sess_dir=sess_dir, cid=cid, whisper_model=w_id,
+                    wm=wm, tx_lang=tx_lang, minilm=minilm,
+                    audio_url_cache=audio_url_cache, ac_curve=ac_curve, audio_offset=fetch_start,
+                )
+                dt_p = time.time() - t_one
+                if passed:
+                    accepted.append(cand_item)
+                    accepted.sort(key=lambda x: -float(x["score"]))
+                    with STATE_LOCK:
+                        S["peaks"] = [_to_pub_peak_entry(c, r_i) for r_i, c in enumerate(accepted[:top], 1)]
+                        S["peaks_rev"] = int(S.get("peaks_rev", 0)) + 1
+                    log(f"  [Peak {len(accepted)}/{top}] {fmt_hms(cand_item['start'])}-{fmt_hms(cand_item['end'])} "
+                        f"Score {cand_item['score']} ({'cached' if was_cached else f'{dt_p:.1f}s'}) — {cand_item['reason']}")
+                    if not prompt_str and len(accepted) >= top:
+                        # Record any remaining unevaluated items from eval_list + spares for optional Deep Search
+                        unconsumed_spares = eval_list[idx_e:] + unconsumed_spares
+                        break
                 else:
-                    S["chat_status"] = chat_dl.get("status", "unavailable")
-                    S["chat_message"] = chat_dl.get("status_message", "Live Chat Replay unavailable.")
-                    S["chat_peaks"] = []
-                    log(f"  {S['chat_message']}")
-            else:
-                S["chat_status"] = "unavailable"
-                S["chat_message"] = "Live Chat Replay is only available for YouTube livestream VOD URLs."
-                S["chat_peaks"] = []
+                    rejected_reserve.append(cand_item)
+                    log(f"  [Rejected @ {fmt_hms(pk['t'])}] {rej_rsn} — trying next spare peak...")
+        finally:
+            try:
+                del wm
+            except Exception:
+                pass
+            gc.collect()
+            if minilm is not None and not prompt_str:
+                minilm.unload()
+                minilm = None
 
-        # 5 & 7. Contextual semantic analysis + Candidate discovery
-        set_stage("Contextual analysis", 0, 1, "windows", "contextual")
-        log("Stage 5/13: Analyzing dialogue meaning, humor/surprise/gameplay context, and setup->payoff arcs...")
-        seg_cap = min(top + 3, max(top + 1, int(top * 1.4))) if is_url(source) else None
-        shortlist = discover_and_rank_candidates(
-            feats=feats, audio_offset=fetch_start, transcript=transcript,
-            batch_start=b_start, batch_end=b_end, top_k=top, target_len=float(ln),
-            min_score=float(min_score), models_dir=MODELS,
-            prior_moments=sess_state.get("selected_moments", []),
-            progress_cb=lambda _st, d, tot, u: set_stage("Contextual analysis", d, tot, u, "contextual"),
-            shortlist_cap=seg_cap,
-            cancel_cb=check_cancel,
-            chat_peaks=chat_peaks_list,
-        )
-        set_stage("Candidate discovery", len(shortlist), max(1, len(shortlist)), "candidates", "discovery")
-        if not shortlist:
-            raise RuntimeError("No entertaining highlight moments met the quality threshold. Try lowering 'Min quality score'.")
+        timings["peak_transcribe_sec"] = round(time.time() - t_tx0, 2)
+        S["spare_candidates"] = unconsumed_spares
 
-        # 9. Retrieve ONLY shortlisted candidate video segments (fast stream-copy, max 2 workers, dedup + cache reuse)
+        # Top up only if strict meaning filter left fewer than `top`
+        if len(accepted) < top and rejected_reserve:
+            rejected_reserve.sort(key=lambda x: -float(x["score"]))
+            accepted.extend(rejected_reserve[: (top - len(accepted))])
+
+        # STEP 8: ClipAnything prompt re-ranking on found & transcribed peaks
+        if prompt_str:
+            try:
+                accepted = rerank_peaks_with_prompt(accepted, prompt_str, minilm=minilm, models_dir=MODELS)
+            finally:
+                if minilm is not None:
+                    minilm.unload()
+        elif minilm is not None:
+            minilm.unload()
+
+        accepted.sort(key=lambda x: -float(x["score"]))
+        shortlist = accepted[:top]
+        set_stage("Contextual analysis", len(shortlist), max(1, len(shortlist)), "peaks", "contextual")
+
+        # Stage 9: Retrieve ONLY shortlisted video segments [start, end]
+        t_seg = time.time()
         set_stage("Segment retrieval", 0, len(shortlist), "segments", "segments")
-        log(f"Stage 9/13: Retrieving {len(shortlist)} selected video segment(s) (never downloading full source MP4)...")
+        log(f"Stage 9: Retrieving {len(shortlist)} selected video segment(s) (never downloading full source)...")
         stream_fmts = None
         if is_url(source):
             try:
@@ -2815,88 +3555,45 @@ def job_analyze(
             except Exception as fmt_err:
                 log(f"  Stream URL pre-resolve deferred ({fmt_err}); falling back per-segment.")
 
-        # Deduplicate overlapping/identical windows before spawning downloads
-        unique_indices: list[int] = []
-        dup_of: dict[int, int] = {}
-        for idx0, c in enumerate(shortlist):
-            matched_parent = None
-            for p_idx in unique_indices:
-                parent = shortlist[p_idx]
-                if c["start"] >= parent["start"] - 0.3 and (c["start"] + c["dur"]) <= (parent["start"] + parent["dur"] + 0.5):
-                    matched_parent = p_idx
-                    break
-            if matched_parent is not None:
-                dup_of[idx0] = matched_parent
-            else:
-                unique_indices.append(idx0)
-
-        free_mb = (psutil.virtual_memory().available / (1024 * 1024)) if psutil else 2048.0
-        seg_workers = 1 if (not is_url(source) or len(unique_indices) <= 1 or free_mb < 900.0) else 2
-        seg_prog = {i: 0.0 for i in range(len(shortlist))}
-        seg_lock = threading.Lock()
         seg_results: dict[int, tuple[str, float, bool]] = {}
         seg_errors: dict[int, str] = {}
-        children_of: dict[int, list[int]] = {}
-        for ch_i, pa_i in dup_of.items():
-            children_of.setdefault(pa_i, []).append(ch_i)
+        seg_lock = threading.Lock()
+        done_segs = [0]
 
-        def _update_seg_prog(idx0: int, pct: float):
-            with seg_lock:
-                seg_prog[idx0] = max(seg_prog.get(idx0, 0.0), float(pct))
-                for ch_i in children_of.get(idx0, []):
-                    seg_prog[ch_i] = seg_prog[idx0]
-                done_equiv = round(sum(seg_prog.values()) / 100.0, 2)
-                set_stage("Segment retrieval", done_equiv, len(shortlist), "segments", "segments")
-
-        def _retrieve_one(idx0: int):
+        def _fetch_one_seg(idx0: int, c: dict):
             check_cancel()
-            c = shortlist[idx0]
-            t_seg0 = time.time()
-            cache_hit = is_url(source) and (_valid_cached_segment(os.path.join(work, _seg_cache_name(source, c["start"], c["dur"])), c["dur"]) is not None)
-            seg_p, off, is_tmp = fetch_segment(
-                source, c["start"], c["dur"], work, f"b{b_num}_{idx0 + 1:02d}",
-                stream_fmts=stream_fmts,
-                progress_cb=lambda pct, i=idx0: _update_seg_prog(i, pct),
-            )
-            dt_seg = time.time() - t_seg0
-            mb_seg = (os.path.getsize(seg_p) / 1e6) if (is_tmp and os.path.isfile(seg_p)) else 0.0
+            t_s0 = time.time()
+            seg_p, off, is_tmp = fetch_segment(source, c["start"], c["dur"], work, f"b{b_num}_{idx0 + 1:02d}", stream_fmts=stream_fmts)
             with seg_lock:
                 seg_results[idx0] = (seg_p, off, is_tmp)
-                seg_prog[idx0] = 100.0
-                for ch_i in children_of.get(idx0, []):
-                    seg_prog[ch_i] = 100.0
-                done_equiv = round(sum(seg_prog.values()) / 100.0, 2)
-                set_stage("Segment retrieval", done_equiv, len(shortlist), "segments", "segments")
-            tag_msg = "reused cached segment" if cache_hit else f"{dt_seg:.1f}s, {mb_seg:.1f}MB"
-            log(f"  [{idx0 + 1}/{len(shortlist)}] Segment @ {fmt_hms(c['start'])} ({tag_msg})")
+                done_segs[0] += 1
+                set_stage("Segment retrieval", done_segs[0], len(shortlist), "segments", "segments")
+            log(f"  [{idx0 + 1}/{len(shortlist)}] Segment @ {fmt_hms(c['start'])} ({time.time() - t_s0:.1f}s)")
 
+        free_mb = (psutil.virtual_memory().available / (1024 * 1024)) if psutil else 2048.0
+        seg_workers = 2 if (is_url(source) and len(shortlist) >= 2 and free_mb >= 750.0) else 1
         if seg_workers == 1:
-            for idx0 in unique_indices:
+            for idx0, c in enumerate(shortlist):
                 try:
-                    _retrieve_one(idx0)
+                    _fetch_one_seg(idx0, c)
                 except Cancelled:
                     raise
                 except Exception as seg_err:
                     seg_errors[idx0] = str(seg_err)
-                    _update_seg_prog(idx0, 100.0)
-                    log(f"  WARNING: Segment #{idx0 + 1} @ {fmt_hms(shortlist[idx0]['start'])} failed ({seg_err}); continuing with remaining segments.")
+                    log(f"  WARNING: Segment #{idx0 + 1} failed ({seg_err}).")
         else:
-            log(f"  Using {seg_workers} parallel retrieval workers (hardware limit: max 2)...")
-            with concurrent.futures.ThreadPoolExecutor(max_workers=seg_workers) as pool:
-                futs = {pool.submit(_retrieve_one, idx0): idx0 for idx0 in unique_indices}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sp_pool:
+                futs = {sp_pool.submit(_fetch_one_seg, idx0, c): idx0 for idx0, c in enumerate(shortlist)}
                 for fut in concurrent.futures.as_completed(futs):
                     idx0 = futs[fut]
                     try:
                         fut.result()
                     except Cancelled:
                         kill_all()
-                        for other in futs:
-                            other.cancel()
                         raise
                     except Exception as seg_err:
                         seg_errors[idx0] = str(seg_err)
-                        _update_seg_prog(idx0, 100.0)
-                        log(f"  WARNING: Segment #{idx0 + 1} @ {fmt_hms(shortlist[idx0]['start'])} failed ({seg_err}); continuing with remaining segments.")
+                        log(f"  WARNING: Segment #{idx0 + 1} failed ({seg_err}).")
 
         fetched = []
         for idx0, c in enumerate(shortlist):
@@ -2904,21 +3601,14 @@ def job_analyze(
                 seg_p, off, is_tmp = seg_results[idx0]
                 c["seg"], c["off"], c["tmp"], c["tag_idx"], c["_cand_idx"] = seg_p, off, is_tmp, len(fetched) + 1, idx0
                 fetched.append(c)
-            elif idx0 in dup_of and dup_of[idx0] in seg_results:
-                p_idx = dup_of[idx0]
-                parent = shortlist[p_idx]
-                p_seg, p_off, p_tmp = seg_results[p_idx]
-                rel_off = p_off + max(0.0, c["start"] - parent["start"])
-                c["seg"], c["off"], c["tmp"], c["tag_idx"], c["_cand_idx"] = p_seg, round(rel_off, 3), p_tmp, len(fetched) + 1, idx0
-                fetched.append(c)
-                log(f"  [{idx0 + 1}/{len(shortlist)}] Segment @ {fmt_hms(c['start'])} deduplicated (reused #{p_idx + 1})")
         if not fetched:
             first_err = next(iter(seg_errors.values()), "No segments could be retrieved.")
             raise RuntimeError(f"All segment retrievals failed: {first_err}")
+        timings["segment_fetch_sec"] = round(time.time() - t_seg, 2)
 
-        # 6. Sampled visual frame analysis + YuNet facecam detection (1:1 crop + safe fallback)
+        # Stage 8/6: Visual frame analysis + YuNet facecam detection + optional Gemini blend
+        t_vis = time.time()
         set_stage("Visual frame analysis", 0, len(fetched), "segments", "facecam")
-        log("Stage 6/13: Sampling frames for YuNet facecam detection, gameplay motion, and scene transitions...")
         cam_pool = []
         per_seg_frames = []
         for idx_v, c in enumerate(fetched, 1):
@@ -2937,121 +3627,65 @@ def job_analyze(
         ) if cam_pool else ([], 0.0, True, "No video frames available for facecam detection.")
         cam = cams_det[0] if cams_det else None
         S["cam"], S["cams"], S["cam_conf"], S["cam_fallback"], S["cam_warning"] = cam, cams_det, conf, cam_fb, cam_warn
-        if cam_warn:
-            log(f"  WARNING: {cam_warn}")
-        elif len(cams_det) > 1:
-            log(f"  Multiple facecams detected automatically ({len(cams_det)} cams, conf {conf:.2f}).")
-        elif cam:
-            log(f"  Facecam detected with high confidence ({cam}, conf {conf:.2f}).")
 
-        # Optional Dual AI Engine: Gemini API or Auto Mode (chunked transcripts + compact keyframes ONLY)
         if ai_mode in ("gemini", "auto"):
             if not api_key:
                 S["active_ai_engine"] = "Local AI (Auto Fallback: no Gemini key configured)"
-                log("Auto Mode: no Gemini API key saved — using Local AI engine.")
             else:
-                log(f"Running {g_model} contextual analysis on {len(fetched)} chunk(s) (keyframes + transcript only)...")
                 frames_by_idx: dict[int, list[bytes]] = {}
                 for c, frs in zip(fetched, per_seg_frames):
                     jpgs = []
                     for kf in (frs[len(frs) // 3], frs[(2 * len(frs)) // 3]) if len(frs) >= 3 else frs[:1]:
                         h, w = kf.shape[:2]
                         if w > 480:
-                            nh = max(2, int(round(h * 480.0 / w)))
-                            kf = cv2.resize(kf, (480, nh), interpolation=cv2.INTER_AREA)
+                            kf = cv2.resize(kf, (480, max(2, int(round(h * 480.0 / w)))), interpolation=cv2.INTER_AREA)
                         ok, buf = cv2.imencode(".jpg", kf, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
                         if ok:
                             jpgs.append(buf.tobytes())
                     frames_by_idx[int(c["_cand_idx"])] = jpgs
                 try:
                     c_inputs = [
-                        {
-                            "_cand_idx": c["_cand_idx"],
-                            "start": c["start"],
-                            "end": c["end"],
-                            "transcript": c["text"],
-                            "audio_score": c["audio_pts"],
-                            "visual_score": score_visual_frames(frs, cams_det or cam)["visual_pts"],
-                        }
+                        {"_cand_idx": c["_cand_idx"], "start": c["start"], "end": c["end"],
+                         "transcript": c["text"], "audio_score": c["audio_pts"],
+                         "visual_score": score_visual_frames(frs, cams_det or cam)["visual_pts"]}
                         for c, frs in zip(fetched, per_seg_frames)
                     ]
-                    g_scores, g_usage = analyze_candidates_gemini(
-                        api_key, g_model, c_inputs, frames_by_idx, GEMINI_CACHE,
-                        video_id=canonical_source_id(source),
-                    )
+                    g_scores, g_usage = analyze_candidates_gemini(api_key, g_model, c_inputs, frames_by_idx, GEMINI_CACHE, video_id=cid)
                     blend_gemini_scores(fetched, g_scores)
                     S["active_ai_engine"] = f"Gemini API ({g_model})"
                     S["ai_usage"] = g_usage
-                    log(f"  Gemini ({g_model}) scored {len(g_scores)} candidate(s) "
-                        f"(requests={g_usage['requests']}, cache_hits={g_usage['cache_hits']}, tokens={g_usage['input_tokens']+g_usage['output_tokens']}).")
                 except GeminiError as ge:
                     if ai_mode == "auto" and auto_fb:
                         S["active_ai_engine"] = f"Local AI (Auto Fallback: {ge.kind})"
-                        log(f"  Auto Mode fallback -> Local AI ({ge.safe_message})")
                     else:
                         raise RuntimeError(f"Gemini API failed: {ge.safe_message}")
-                except Exception as ge:
+                except Exception:
                     if ai_mode == "auto" and auto_fb:
                         S["active_ai_engine"] = "Local AI (Auto Fallback: error)"
-                        log("  Auto Mode fallback -> Local AI (unexpected Gemini error).")
                     else:
                         raise RuntimeError("Gemini API failed unexpectedly.")
 
-        # 8. Final multimodal moment ranking
-        set_stage("Moment ranking", 0, len(fetched), "moments", "ranking")
         for c, frs in zip(fetched, per_seg_frames):
             vis = score_visual_frames(frs, cams_det or cam)
             c["visual_pts"] = vis["visual_pts"]
-            c["sampled_frames"] = vis["sampled_frames"]
-            c["score"] = round(min(99.9, c["pre_visual_score"] + c["visual_pts"]), 1)
+            raw_sc = float(c["score"]) + float(vis["visual_pts"]) * 0.25
+            c["score"] = round(min(float(c.get("coherence_cap", 99.0)), max(10.0, raw_sc)), 1)
 
-        fetched.sort(key=lambda x: -x["score"])
-        selected = fetched[:top]
-        kept_paths = {c["seg"] for c in selected}
-        for c in fetched[top:]:
-            if c.get("tmp") and c["seg"] not in kept_paths and os.path.exists(c["seg"]):
-                try:
-                    os.remove(c["seg"])
-                except OSError:
-                    pass
-
-        selected.sort(key=lambda x: -x["score"])
-        plist = []
-        for rank_i, c in enumerate(selected, 1):
-            snippet = c["text"][:96] + ("..." if len(c["text"]) > 96 else "")
-            plist.append({
-                "i": rank_i,
-                "t": c["t"],
-                "center": c["center"],
-                "start": c["start"],
-                "end": c["end"],
-                "dur": c["dur"],
-                "score": c["score"],
-                "audio_pts": c["audio_pts"],
-                "context_pts": c["context_pts"],
-                "visual_pts": c["visual_pts"],
-                "complete_pts": c["complete_pts"],
-                "chat_pts": c.get("chat_pts", 0.0),
-                "chat_score": c.get("chat_score", 0.0),
-                "chat_peak_t": c.get("chat_peak_t"),
-                "chat_reactions": c.get("chat_reactions", []),
-                "category": c.get("category", "Highlight"),
-                "reason": c.get("reason", ""),
-                "origin": c.get("origin", "multimodal"),
-                "snippet": snippet,
-                "seg": c["seg"],
-                "off": c["off"],
-                "tmp": c["tmp"],
-                "segs": c["segs"],
-                "hits": c["hits"],
-            })
-        S["peaks"] = plist
-        S["clips_target"] = len(plist)
+        fetched.sort(key=lambda x: -float(x["score"]))
+        plist = [_to_pub_peak_entry(c, rank_i) for rank_i, c in enumerate(fetched, 1)]
+        with STATE_LOCK:
+            S["peaks"] = plist
+            S["peaks_rev"] = int(S.get("peaks_rev", 0)) + 1
+            S["clips_target"] = len(plist)
+        timings["vision_gemini_sec"] = round(time.time() - t_vis, 2)
         S["metrics"]["analysis_sec"] = round(max(0.05, time.time() - t_an_0), 2)
-        set_stage("Moment ranking", len(plist), len(plist), "moments", "ranking")
-        log(f"Stage 8/13: Ranked {len(plist)} high-quality moment(s) in {S['metrics']['analysis_sec']:.1f}s [{S['active_ai_engine']}].")
+        S["metrics"]["stage_timings"] = dict(timings)
+        log(f"[Timing] chat+comments={timings.get('chat_comments_sec',0):.1f}s | analyze={timings.get('chat_analysis_sec',0):.1f}s | "
+            f"tx_90s={timings.get('peak_transcribe_sec',0):.1f}s | segs={timings.get('segment_fetch_sec',0):.1f}s | "
+            f"vision={timings.get('vision_gemini_sec',0):.1f}s | analysis_total={S['metrics']['analysis_sec']:.1f}s")
 
         if auto_make and render_cfg:
+            t_ren0 = time.time()
             sess_state["interrupted_stage"] = "rendering"
             STORE.save(source, sess_state)
             use_cam = (cams_det if len(cams_det) > 1 else cam) if render_cfg.get("use_cam", True) else None
@@ -3070,6 +3704,10 @@ def job_analyze(
                 batch_idx=b_num,
                 branding_cfg=render_cfg.get("branding"),
             )
+            timings["render_sec"] = round(time.time() - t_ren0, 2)
+            timings["total_sec"] = round(time.time() - t_an_0, 2)
+            S["metrics"]["stage_timings"] = dict(timings)
+            log(f"[Timing Summary] render={timings['render_sec']:.1f}s | TOTAL={timings['total_sec']:.1f}s")
         else:
             sess_state["interrupted_stage"] = "review"
             STORE.save(source, sess_state)
@@ -3140,9 +3778,14 @@ def pub_peaks():
         dict(
             i=p["i"], t=round(p["t"], 1), start=round(p["start"], 1), end=round(p["end"], 1),
             dur=round(p.get("dur", S["len"]), 1), score=round(p["score"], 1), hits=p["hits"],
-            category=p.get("category", "Highlight"), reason=p.get("reason", ""), snippet=p.get("snippet", ""),
+            category=p.get("category", "Highlight"), hook_title=p.get("hook_title", ""), reason=p.get("reason", ""), snippet=p.get("snippet", ""),
+            hook_score=p.get("hook_score", 0), flow_score=p.get("flow_score", 0),
+            value_score=p.get("value_score", 0), energy_score=p.get("energy_score", 0),
             audio_pts=p.get("audio_pts", 0), context_pts=p.get("context_pts", 0), visual_pts=p.get("visual_pts", 0),
             chat_pts=p.get("chat_pts", 0), chat_score=p.get("chat_score", 0),
+            distinct_reactors=p.get("distinct_reactors", 0), z_score=p.get("z_score", 0),
+            spike_mult=p.get("spike_mult", 1.0), comment_likes=p.get("comment_likes", 0),
+            prompt_score=p.get("prompt_score"), origin=p.get("origin", "live_chat"),
             chat_peak_t=p.get("chat_peak_t"), chat_reactions=p.get("chat_reactions", []),
         )
         for p in S["peaks"]
@@ -3220,6 +3863,8 @@ def status():
         log=S["log"], cam=S["cam"], cams=S["cams"], cam_conf=S["cam_conf"],
         cam_fallback=S["cam_fallback"], cam_warning=S["cam_warning"],
         chat_status=S["chat_status"], chat_message=S["chat_message"], chat_peaks=S["chat_peaks"],
+        peaks_rev=S.get("peaks_rev", 0), clip_prompt=S.get("clip_prompt", ""),
+        spare_count=len(S.get("spare_candidates") or []),
         clips=verified_clips, failed_clips=S["failed_clips"],
         export_summary=S["export_summary"],
         active_ai_engine=S["active_ai_engine"], ai_usage=S["ai_usage"],
@@ -3242,7 +3887,7 @@ def _val_cam_box(box) -> list[float]:
 def _parse_chat_and_cam_opts(d: dict, fallback_chat: dict | None = None, fallback_multi: bool | None = None):
     cfg_all = CFG_STORE.load() if CFG_STORE else copy.deepcopy(DEFAULT_SETTINGS)
     chat_def = dict(fallback_chat or cfg_all.get("chat") or DEFAULT_SETTINGS["chat"])
-    chat_enabled = bool(d.get("chat_enabled", chat_def.get("enabled", False)))
+    chat_enabled = bool(d.get("chat_enabled", chat_def.get("enabled", True)))
     win_raw = d.get("chat_window_sec", chat_def.get("pre_peak_window_sec", 20))
     win_sec = num(win_raw, "Chat Analysis Window (sec)", 5, 60, True)
     sens = d.get("chat_sensitivity", chat_def.get("sensitivity", "medium"))
@@ -3317,6 +3962,7 @@ def api_analyze():
             b_idx = num(b_idx, "Batch number", 1, 100, True)
         auto_make = bool(d.get("auto_make", True))
         resume_flag = bool(d.get("resume", False))
+        clip_prompt = str(d.get("prompt") or "").strip()[:200]
         chat_cfg, multi_cam_auto = _parse_chat_and_cam_opts(d)
         rcfg = _parse_render_cfg(d) if auto_make else None
     except ValueError as e:
@@ -3332,7 +3978,8 @@ def api_analyze():
         )
         if not resume_flag:
             S.update(
-                log=[], peaks=[], clips=[], failed_clips=[], cur_clip="", clip_pct=0.0,
+                log=[], peaks=[], peaks_rev=0, spare_candidates=[], clip_prompt=clip_prompt,
+                clips=[], failed_clips=[], cur_clip="", clip_pct=0.0,
                 clips_done=0, clips_target=top,
                 cam=None, cams=[], cam_conf=0.0, cam_fallback=False, cam_warning="",
                 chat_status="disabled" if not chat_cfg["enabled"] else "idle",
@@ -3348,15 +3995,201 @@ def api_analyze():
         clear_temp_outputs_for_new_session()
     S["last_cfg"] = dict(
         source=src, top=top, ln=ln, ms=ms, model=w_model, auto_make=auto_make, rcfg=rcfg,
-        chat_cfg=chat_cfg, multi_cam_auto=multi_cam_auto,
+        chat_cfg=chat_cfg, multi_cam_auto=multi_cam_auto, clip_prompt=clip_prompt,
     )
     threading.Thread(
         target=job_analyze,
         args=(src, top, ln, ms, w_model, b_idx, auto_make, rcfg, resume_flag, job),
-        kwargs={"chat_cfg": chat_cfg, "multi_cam_auto": multi_cam_auto},
+        kwargs={"chat_cfg": chat_cfg, "multi_cam_auto": multi_cam_auto, "clip_prompt": clip_prompt},
         daemon=True,
     ).start()
     return jsonify(ok=True, job=job)
+
+
+_PREFETCH_LOCK = threading.Lock()
+_PREFETCH_TOKEN = [0]
+
+
+@app.post("/api/prefetch_chat")
+def api_prefetch_chat():
+    """On URL paste: validates the 11-char video ID and fetches ONLY live chat replay (no video, no audio)."""
+    try:
+        d = body()
+        src = check_source(d.get("source", ""))
+        vid = extract_youtube_video_id(src)
+        if not vid or not is_url(src):
+            return jsonify(ok=False, skipped=True)
+    except Exception:
+        return jsonify(ok=False, skipped=True)
+
+    if S.get("state") == "running" or STORE is None:
+        return jsonify(ok=True, deferred=True, video_id=vid)
+
+    with _PREFETCH_LOCK:
+        _PREFETCH_TOKEN[0] += 1
+        tok = _PREFETCH_TOKEN[0]
+
+    def _bg_prefetch():
+        cid = canonical_source_id(src)
+        sess_dir = STORE.session_dir(src)
+        if S.get("state") in ("idle", "done", "ready", "cancelled"):
+            S["source"] = src
+            S["video_id"] = vid
+            S["chat_status"] = "loading"
+            S["chat_message"] = "Fetching chat replay... 0 messages"
+        try:
+            meta = get_meta(src)
+            if tok != _PREFETCH_TOKEN[0] or S.get("state") == "running":
+                return
+            S["meta"] = meta
+            res = fetch_live_chat_replay(
+                src=src, canonical_id=cid, video_id=meta.get("video_id") or vid,
+                has_live_chat=bool(meta.get("has_live_chat", False)),
+                sess_dir=sess_dir, ytdlp_cmd_fn=ytdlp_cmd, popen_fn=popen,
+                kill_tree_fn=kill_tree, untrack_fn=untrack,
+                check_cancel_fn=lambda: None,
+                progress_cb=lambda n: (
+                    S.update(chat_message=f"Fetching chat replay... {n:,} messages")
+                    if (tok == _PREFETCH_TOKEN[0] and S.get("state") != "running") else None
+                ),
+            )
+            if tok == _PREFETCH_TOKEN[0] and S.get("state") != "running":
+                S["chat_status"] = res.get("status", "unavailable")
+                S["chat_message"] = res.get("status_message", "")
+        except Exception:
+            if tok == _PREFETCH_TOKEN[0] and S.get("state") != "running":
+                S["chat_status"] = "unavailable"
+                S["chat_message"] = "Could not pre-fetch chat replay (will retry on Generate)."
+
+    threading.Thread(target=_bg_prefetch, daemon=True).start()
+    return jsonify(ok=True, video_id=vid)
+
+
+@app.post("/api/rerank")
+def api_rerank():
+    """Step 8: Embeds prompt with MiniLM and re-ranks already-found chat peaks with zero re-transcription."""
+    try:
+        d = body()
+        prompt_str = str(d.get("prompt") or "").strip()[:200]
+        if not S.get("peaks"):
+            return jerr("Analyze a video first before re-ranking peaks.", 400)
+    except ValueError as e:
+        return jerr(str(e), 400)
+    if S.get("state") == "running":
+        return jerr("Wait for the active task to finish before re-ranking.", 409)
+    with STATE_LOCK:
+        cur_peaks = list(S.get("peaks") or [])
+        if prompt_str:
+            updated = rerank_peaks_with_prompt(cur_peaks, prompt_str, models_dir=MODELS)
+        else:
+            updated = [dict(p, score=float(p.get("base_score") or p.get("score") or 50.0), prompt_score=None) for p in cur_peaks]
+            updated.sort(key=lambda x: -float(x["score"]))
+            for r_i, item in enumerate(updated, 1):
+                item["i"] = r_i
+        S["peaks"] = updated
+        S["clip_prompt"] = prompt_str
+        S["peaks_rev"] = int(S.get("peaks_rev", 0)) + 1
+    return jsonify(ok=True, peaks=pub_peaks(), prompt=prompt_str)
+
+
+@app.post("/api/deep_search")
+def api_deep_search():
+    """Step 8 Optional Deep Search: lazily transcribes additional spare candidate regions (90s slices only)
+    when requested explicitly by the user, then re-ranks with the prompt."""
+    try:
+        d = body()
+        prompt_str = str(d.get("prompt") or S.get("clip_prompt") or "").strip()[:200]
+        extra_cnt = num(d.get("extra_count", 6), "Extra regions", 1, 12, True)
+        if not S.get("source") or not S.get("meta"):
+            return jerr("Analyze a video first before running Deep Search.", 400)
+    except ValueError as e:
+        return jerr(str(e), 400)
+    if not BUSY.acquire(blocking=False):
+        return jerr("Another task is currently running.", 409)
+
+    def _run_deep():
+        try:
+            source = S["source"]
+            meta = S["meta"]
+            sess_dir = STORE.session_dir(source)
+            cid = canonical_source_id(source)
+            cfg = S.get("last_cfg") or {}
+            w_model = cfg.get("model", "tiny.en")
+            top = int(cfg.get("top", 10))
+            ln = float(cfg.get("ln", S.get("len", 35)))
+
+            spares = list(S.get("spare_candidates") or [])
+            if not spares:
+                # Generate additional evenly spaced candidate centers avoiding existing peaks (still 90s slices ONLY!)
+                dur = float(meta.get("duration") or 0.0)
+                existing_ts = [float(p.get("center") or p.get("t") or 0.0) for p in S.get("peaks", [])]
+                step = max(90.0, dur / max(4, extra_cnt + len(existing_ts) + 2))
+                t_pos = step
+                while t_pos < dur - 35.0 and len(spares) < extra_cnt:
+                    if all(abs(t_pos - et) >= 75.0 for et in existing_ts):
+                        spares.append({"t": round(t_pos, 1), "origin": "deep_search", "distinct_reactors": 0, "z_score": 1.0, "spike_mult": 1.0, "reactions": []})
+                    t_pos += step
+
+            batch_spares = spares[:extra_cnt]
+            S["spare_candidates"] = spares[extra_cnt:]
+            if not batch_spares:
+                log("Deep Search: no additional unexplored regions remain.")
+                return
+
+            with STATE_LOCK:
+                S["state"] = "running"
+                S["cancel"] = False
+            wm, w_id, tx_lang = _load_whisper_model(w_model)
+            minilm = MiniLMSemanticScorer(MODELS)
+            if not minilm.load():
+                minilm = None
+            audio_cache: dict = {}
+            new_cands: list[dict] = []
+            try:
+                log(f"Deep Search: lazily transcribing {len(batch_spares)} additional 90s candidate slice(s)...")
+                for idx_s, pk in enumerate(batch_spares, 1):
+                    check_cancel()
+                    set_stage("Transcribing peaks", idx_s - 1, len(batch_spares), "peaks", "transcript", display_name=f"Deep search {idx_s}/{len(batch_spares)}")
+                    cand_item, passed, _, _ = _evaluate_candidate_slice(
+                        source=source, pk=pk, duration=meta["duration"],
+                        b_start=0.0, b_end=meta["duration"], target_len=ln,
+                        sess_dir=sess_dir, cid=cid, whisper_model=w_id,
+                        wm=wm, tx_lang=tx_lang, minilm=minilm, audio_url_cache=audio_cache,
+                    )
+                    if passed:
+                        new_cands.append(_to_pub_peak_entry(cand_item, 1))
+                merged = list(S.get("peaks") or []) + new_cands
+                if prompt_str:
+                    merged = rerank_peaks_with_prompt(merged, prompt_str, minilm=minilm, models_dir=MODELS)
+                else:
+                    merged.sort(key=lambda x: -float(x["score"]))
+                    for r_i, item in enumerate(merged, 1):
+                        item["i"] = r_i
+                with STATE_LOCK:
+                    S["peaks"] = merged[: max(top, len(S.get("peaks") or []))]
+                    S["clip_prompt"] = prompt_str
+                    S["peaks_rev"] = int(S.get("peaks_rev", 0)) + 1
+                    S["state"] = "ready"
+                    S["phase"] = "review"
+                log(f"Deep Search complete: evaluated {len(batch_spares)} slice(s), added {len(new_cands)} qualifying highlight(s).")
+            finally:
+                try:
+                    del wm
+                except Exception:
+                    pass
+                gc.collect()
+                if minilm is not None:
+                    minilm.unload()
+        except Cancelled:
+            S["state"] = "ready"
+        except Exception as exc:
+            log(f"Deep Search error: {exc}")
+            S["state"] = "ready"
+        finally:
+            BUSY.release()
+
+    threading.Thread(target=_run_deep, daemon=True).start()
+    return jsonify(ok=True)
 
 
 @app.post("/api/approve_next")
@@ -3805,7 +4638,7 @@ def _safe_out_target(filename: str) -> str | None:
     return cand
 
 
-def register_output(filename: str, srt_name: str | None = None, ttl_sec: int | None = None) -> None:
+def register_output(filename: str, srt_name: str | None = None, ttl_sec: int | None = None, clip_meta: dict | None = None) -> None:
     if not OUT or not filename:
         return
     now = time.time()
@@ -3818,13 +4651,19 @@ def register_output(filename: str, srt_name: str | None = None, ttl_sec: int | N
     with _REG_LOCK:
         reg = _read_reg_unlocked()
         prev = reg.get(base) if isinstance(reg.get(base), dict) else {}
-        reg[base] = {
+        entry = {
             "created_at": now,
             "expires_at": now + ttl,
             "downloaded": bool(prev.get("downloaded", False)),
             "saved_paths": list(prev.get("saved_paths") or []),
             "srt": srt_name or prev.get("srt"),
         }
+        prev_meta = prev.get("clip_meta") if isinstance(prev.get("clip_meta"), dict) else None
+        if isinstance(clip_meta, dict) and clip_meta:
+            entry["clip_meta"] = clip_meta
+        elif prev_meta:
+            entry["clip_meta"] = prev_meta
+        reg[base] = entry
         _write_reg_unlocked(reg)
 
 
@@ -4326,6 +5165,7 @@ def api_outputs():
             u = quote(fn)
             base = os.path.splitext(fn)[0]
             saved_paths = list(ent.get("saved_paths") or [])
+            cm = ent.get("clip_meta") if isinstance(ent.get("clip_meta"), dict) else {}
             items.append({
                 "name": fn,
                 "size": os.path.getsize(fp),
@@ -4339,6 +5179,18 @@ def api_outputs():
                 "url": f"/files/{u}",
                 "dl_url": f"/files/{u}?dl=1",
                 "has_srt": os.path.isfile(os.path.join(out_dir, base + ".srt")),
+                "score": cm.get("score"),
+                "hook_title": str(cm.get("hook_title") or ""),
+                "category": str(cm.get("category") or ""),
+                "reason": str(cm.get("reason") or ""),
+                "snippet": str(cm.get("snippet") or ""),
+                "dur": cm.get("dur"),
+                "start": cm.get("start"),
+                "end": cm.get("end"),
+                "hook_score": cm.get("hook_score"),
+                "flow_score": cm.get("flow_score"),
+                "value_score": cm.get("value_score"),
+                "energy_score": cm.get("energy_score"),
             })
     last_dir = ""
     try:
@@ -4840,6 +5692,237 @@ def api_gdrive_cancel():
     return jsonify(ok=True)
 
 
+# ---------------- Auto-Update (GitHub Releases) APIs ----------------
+UPDATE_LOCK = threading.Lock()
+UPDATE_CANCEL = threading.Event()
+UPDATE_STATE = {
+    "status": "idle",        # idle | unconfigured | checking | up_to_date | available | downloading | ready | error
+    "current_version": APP_VERSION,
+    "latest_version": "",
+    "tag_name": "",
+    "release_url": "",
+    "release_notes": "",
+    "asset_url": "",
+    "asset_name": "",
+    "asset_size": 0,
+    "downloaded_path": "",
+    "progress_pct": 0.0,
+    "message": "",
+    "checked_at": 0.0,
+}
+
+
+def _update_install_mode() -> str:
+    if not is_frozen():
+        return "source"
+    return "portable" if is_portable_mode() else "installed"
+
+
+def _public_update_state() -> dict:
+    cfg_u = CFG_STORE.load().get("updates", {}) if CFG_STORE else {}
+    with UPDATE_LOCK:
+        st = dict(UPDATE_STATE)
+    st["mode"] = _update_install_mode()
+    st["auto_check"] = bool(cfg_u.get("auto_check", True))
+    st["auto_download"] = bool(cfg_u.get("auto_download", True))
+    st["github_repo"] = str(cfg_u.get("github_repo") or "")
+    st["current_version"] = APP_VERSION
+    return st
+
+
+def _start_update_download_bg() -> bool:
+    with UPDATE_LOCK:
+        if UPDATE_STATE["status"] == "downloading":
+            return True
+        url = str(UPDATE_STATE.get("asset_url") or "").strip()
+        name = str(UPDATE_STATE.get("asset_name") or "").strip()
+        if not url or not name:
+            return False
+        UPDATE_STATE["status"] = "downloading"
+        UPDATE_STATE["progress_pct"] = 0.0
+        UPDATE_STATE["message"] = f"Downloading {name}..."
+    UPDATE_CANCEL.clear()
+
+    def _worker():
+        dest_dir = os.path.join(CACHE or TEMP or ".", "updates")
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name)
+        dest_path = os.path.join(dest_dir, safe_name)
+
+        def _on_prog(pct: float, done_b: int, tot_b: int):
+            with UPDATE_LOCK:
+                UPDATE_STATE["progress_pct"] = float(pct)
+                mb_done = done_b / (1024 * 1024)
+                mb_tot = tot_b / (1024 * 1024) if tot_b else 0.0
+                if mb_tot > 0:
+                    UPDATE_STATE["message"] = f"Downloading update ({pct:.0f}% · {mb_done:.1f}/{mb_tot:.1f} MB)..."
+                else:
+                    UPDATE_STATE["message"] = f"Downloading update ({mb_done:.1f} MB)..."
+
+        try:
+            saved = download_update_asset(url, dest_path, progress_cb=_on_prog, cancel_event=UPDATE_CANCEL)
+            with UPDATE_LOCK:
+                UPDATE_STATE["status"] = "ready"
+                UPDATE_STATE["downloaded_path"] = saved
+                UPDATE_STATE["progress_pct"] = 100.0
+                UPDATE_STATE["message"] = f"Update v{UPDATE_STATE.get('latest_version') or ''} ready — click Restart to Update."
+            log(f"  [Auto-Update] Downloaded {os.path.basename(saved)} — ready to install on restart.")
+        except Exception as exc:
+            with UPDATE_LOCK:
+                UPDATE_STATE["status"] = "error"
+                UPDATE_STATE["message"] = f"Update download failed: {exc}"
+            log(f"  [Auto-Update] Download failed: {exc}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True
+
+
+def _run_update_check_bg(auto_download: bool = False, api_base: str = "https://api.github.com") -> None:
+    cfg_u = CFG_STORE.load().get("updates", {}) if CFG_STORE else {}
+    repo = normalize_repo(cfg_u.get("github_repo") or "")
+    if not repo:
+        with UPDATE_LOCK:
+            UPDATE_STATE["status"] = "unconfigured"
+            UPDATE_STATE["message"] = "Set your GitHub repository (owner/repo) in Settings to enable auto-updates."
+            UPDATE_STATE["checked_at"] = time.time()
+        return
+
+    with UPDATE_LOCK:
+        if UPDATE_STATE["status"] in ("checking", "downloading"):
+            return
+        UPDATE_STATE["status"] = "checking"
+        UPDATE_STATE["message"] = f"Checking GitHub ({repo}) for updates..."
+
+    def _worker():
+        res = check_github_release(repo, APP_VERSION, api_base=api_base)
+        mode = _update_install_mode()
+        if mode == "portable":
+            a_url = res.get("portable_url") or res.get("installer_url") or ""
+            a_name = res.get("portable_name") or res.get("installer_name") or ""
+            a_size = int(res.get("portable_size") or res.get("installer_size") or 0)
+        else:
+            a_url = res.get("installer_url") or res.get("portable_url") or ""
+            a_name = res.get("installer_name") or res.get("portable_name") or ""
+            a_size = int(res.get("installer_size") or res.get("portable_size") or 0)
+
+        should_dl = False
+        with UPDATE_LOCK:
+            UPDATE_STATE["checked_at"] = time.time()
+            UPDATE_STATE["latest_version"] = str(res.get("latest_version") or "")
+            UPDATE_STATE["tag_name"] = str(res.get("tag_name") or "")
+            UPDATE_STATE["release_url"] = str(res.get("release_url") or "")
+            UPDATE_STATE["release_notes"] = str(res.get("release_notes") or "")
+            UPDATE_STATE["asset_url"] = a_url
+            UPDATE_STATE["asset_name"] = a_name
+            UPDATE_STATE["asset_size"] = a_size
+            if not res.get("ok"):
+                UPDATE_STATE["status"] = str(res.get("status") or "error")
+                UPDATE_STATE["message"] = str(res.get("message") or "Update check failed.")
+            elif res.get("update_available"):
+                # Reuse already-downloaded file if present on disk
+                existing = os.path.join(CACHE or TEMP or ".", "updates", re.sub(r"[^A-Za-z0-9._-]+", "_", a_name)) if a_name else ""
+                if existing and os.path.isfile(existing) and os.path.getsize(existing) > 1024:
+                    UPDATE_STATE["status"] = "ready"
+                    UPDATE_STATE["downloaded_path"] = existing
+                    UPDATE_STATE["progress_pct"] = 100.0
+                    UPDATE_STATE["message"] = f"Update v{UPDATE_STATE['latest_version']} ready — click Restart to Update."
+                else:
+                    UPDATE_STATE["status"] = "available"
+                    UPDATE_STATE["message"] = str(res.get("message") or f"New version v{UPDATE_STATE['latest_version']} available.")
+                    should_dl = bool(auto_download and a_url)
+            else:
+                UPDATE_STATE["status"] = "up_to_date"
+                UPDATE_STATE["message"] = str(res.get("message") or f"You are up to date (v{APP_VERSION}).")
+
+        if should_dl:
+            _start_update_download_bg()
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+@app.get("/api/update/status")
+def api_update_status():
+    return jsonify(_public_update_state())
+
+
+@app.post("/api/update/settings")
+def api_update_settings():
+    d = request.get_json(silent=True) or {}
+    if not CFG_STORE:
+        return jerr("Config store unavailable.", 500)
+    raw_repo = str(d.get("github_repo", "")).strip()
+    if raw_repo and not normalize_repo(raw_repo):
+        return jerr("Enter a valid GitHub repository like 'username/ReelvynARC' or full GitHub URL.", 400)
+    patch = {}
+    if "auto_check" in d:
+        patch["auto_check"] = bool(d["auto_check"])
+    if "auto_download" in d:
+        patch["auto_download"] = bool(d["auto_download"])
+    if "github_repo" in d:
+        patch["github_repo"] = normalize_repo(raw_repo)
+    CFG_STORE.save_updates(patch)
+    return jsonify(ok=True, update=_public_update_state())
+
+
+@app.post("/api/update/check")
+def api_update_check():
+    d = request.get_json(silent=True) or {}
+    cfg_u = CFG_STORE.load().get("updates", {}) if CFG_STORE else {}
+    auto_dl = bool(d.get("auto_download", cfg_u.get("auto_download", True)))
+    api_base = str(d.get("api_base") or "https://api.github.com").strip()
+    # Allow loopback api_base only for local testing; otherwise strictly GitHub API
+    if not api_base.startswith(("http://127.0.0.1:", "http://localhost:")):
+        api_base = "https://api.github.com"
+    _run_update_check_bg(auto_download=auto_dl, api_base=api_base)
+    return jsonify(ok=True, update=_public_update_state())
+
+
+@app.post("/api/update/download")
+def api_update_download():
+    if not _start_update_download_bg():
+        return jerr("No downloadable update asset available yet. Check for updates first.", 400)
+    return jsonify(ok=True, update=_public_update_state())
+
+
+@app.post("/api/update/apply")
+def api_update_apply():
+    st = _public_update_state()
+    dl_path = str(st.get("downloaded_path") or "")
+    rel_url = str(st.get("release_url") or "")
+    mode = st.get("mode", "source")
+
+    if dl_path and os.path.isfile(dl_path) and dl_path.lower().endswith(".exe"):
+        app_exe = os.path.abspath(sys.executable) if is_frozen() else ""
+        launch_installer_and_restart(dl_path, app_exe=app_exe)
+
+        def _graceful_exit():
+            time.sleep(0.5)
+            try:
+                shutdown_backend()
+            except Exception:
+                pass
+            os._exit(0)
+
+        threading.Thread(target=_graceful_exit, daemon=True).start()
+        return jsonify(ok=True, action="restarting", message="Installing update and restarting Reelvyn ARC...")
+
+    if dl_path and os.path.isfile(dl_path) and mode == "portable":
+        try:
+            if IS_WIN:
+                subprocess.Popen(["explorer", "/select,", os.path.abspath(dl_path)])
+        except Exception:
+            pass
+        return jsonify(ok=True, action="opened_folder", path=dl_path, message="Opened downloaded Portable update ZIP.")
+
+    if rel_url:
+        try:
+            webbrowser.open(rel_url)
+        except Exception:
+            pass
+        return jsonify(ok=True, action="opened_release", url=rel_url, message="Opened GitHub Releases page.")
+
+    return jerr("No update package ready to apply.", 400)
+
+
 @app.get("/api/history")
 def api_history():
     """Returns processed video history records from D:\\ReelvynARC\\cache\\sessions."""
@@ -5201,35 +6284,37 @@ PAGE = r"""<!doctype html>
 <link rel="icon" type="image/png" href="/api/app_icon.png">
 <style>
 :root {
-  --bg: #080D14;
-  --bg-sec: rgba(11, 18, 32, 0.92);
-  --bg-card: rgba(18, 28, 43, 0.88);
-  --bg-card-top: rgba(21, 31, 46, 0.92);
-  --bg-elev: #151F2E;
-  --bg-in: #0A111C;
-  --bg-hov: rgba(28, 42, 62, 0.78);
-  --cyan: #00B8D9;
-  --cyan-bright: #00D4D8;
-  --teal: #00C9CE;
-  --ink: #F4F7FB;
-  --sub: #A7B4C6;
-  --mut: #718096;
-  --line: rgba(122, 142, 170, 0.14);
-  --line-bright: rgba(122, 142, 170, 0.24);
+  --bg: #0A0D16;
+  --bg-sec: rgba(10, 13, 24, 0.86);
+  --bg-card: #121624;
+  --bg-card-top: #171D30;
+  --bg-elev: #1E253B;
+  --bg-in: #0B0F1A;
+  --bg-hov: rgba(129, 140, 248, 0.08);
+  --cyan: #38BDF8;
+  --cyan-bright: #818CF8;
+  --accent: #6366F1;
+  --teal: #10B981;
+  --ink: #F8FAFC;
+  --sub: #A1ACC2;
+  --mut: #6D7992;
+  --line: rgba(148, 163, 184, 0.14);
+  --line-bright: rgba(148, 163, 184, 0.24);
   --ok: #10B981;
   --warn: #F59E0B;
   --err: #EF4444;
-  --r-xl: 14px;
+  --r-xl: 16px;
   --r-lg: 12px;
-  --r-md: 10px;
-  --r-sm: 8px;
+  --r-md: 9px;
+  --r-sm: 7px;
   --r-pill: 999px;
-  --shadow-card: 0 14px 34px -22px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.035);
+  --shadow-card: 0 14px 34px -16px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.07);
   --font: "Inter", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --mono: "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
+::selection { background: rgba(99, 102, 241, 0.38); color: #FFFFFF; }
 
 html, body {
   margin: 0;
@@ -5237,189 +6322,492 @@ html, body {
   min-height: 100vh;
   background-color: var(--bg);
   background-image:
-    radial-gradient(ellipse 60% 45% at 50% -10%, rgba(18, 38, 70, 0.55) 0%, transparent 70%),
-    radial-gradient(ellipse 55% 40% at 8% 100%, rgba(0, 184, 217, 0.08) 0%, transparent 70%),
-    radial-gradient(ellipse 50% 38% at 96% 100%, rgba(0, 212, 216, 0.05) 0%, transparent 70%),
-    linear-gradient(180deg, #080D14 0%, #0B1220 100%);
+    radial-gradient(ellipse 68% 44% at 50% -6%, rgba(99, 102, 241, 0.22) 0%, transparent 68%),
+    radial-gradient(ellipse 46% 36% at 88% 6%, rgba(6, 182, 212, 0.14) 0%, transparent 65%),
+    radial-gradient(ellipse 44% 36% at 10% 10%, rgba(236, 72, 153, 0.10) 0%, transparent 66%),
+    linear-gradient(180deg, #0A0D16 0%, #0D111E 55%, #090C14 100%);
   background-attachment: fixed;
   color: var(--ink);
   font-family: var(--font);
-  font-size: 14.5px;
+  font-size: 13.5px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
 }
 
+.ambient-grid {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-image: radial-gradient(rgba(148, 163, 184, 0.12) 1px, transparent 1px);
+  background-size: 26px 26px;
+  -webkit-mask-image: radial-gradient(ellipse 85% 60% at 50% 12%, rgba(0, 0, 0, 0.72) 0%, transparent 80%);
+  mask-image: radial-gradient(ellipse 85% 60% at 50% 12%, rgba(0, 0, 0, 0.72) 0%, transparent 80%);
+}
+
 [hidden] { display: none !important; }
 
-/* Lower-Left Abstract Curved Ambient Light Ribbons (matches reference atmosphere) */
 .ambient-curves {
   position: fixed;
   left: -4%;
   bottom: -6%;
-  width: 660px;
+  width: 680px;
   height: 460px;
   pointer-events: none;
   z-index: 0;
-  opacity: 0.32;
+  opacity: 0.14;
 }
 
-/* Desktop Top Header */
+/* Slim 56px Opus-Clip-Style Desktop Header */
 .app-header {
   position: sticky;
   top: 0;
   z-index: 40;
-  min-height: 76px;
+  min-height: 56px;
   background: var(--bg-sec);
-  backdrop-filter: blur(16px);
+  backdrop-filter: blur(18px);
   border-bottom: 1px solid var(--line);
-  padding: 10px 26px;
+  padding: 6px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px 18px;
-  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .hdr-left {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 8px;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 .brand-wrap {
   display: flex;
   align-items: center;
-  gap: 15px;
+  gap: 10px;
   text-decoration: none;
   color: var(--ink);
   min-width: 0;
 }
 
 .brand-logo {
-  height: 52px;
-  width: 52px;
-  border-radius: 12px;
+  height: 30px;
+  width: 30px;
+  border-radius: 8px;
   object-fit: cover;
   display: block;
   flex-shrink: 0;
-  box-shadow: 0 6px 18px -6px rgba(0, 184, 217, 0.42);
+  box-shadow: 0 2px 10px -2px rgba(99, 102, 241, 0.35);
 }
 
-.brand-divider {
-  width: 1px;
-  height: 36px;
-  background: var(--line-bright);
-  flex-shrink: 0;
-}
+.brand-divider { display: none; }
 
 .brand-txt {
   display: flex;
   flex-direction: column;
-  line-height: 1.22;
+  line-height: 1.15;
 }
 
 .brand-row {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 7px;
 }
 
 .brand-name {
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 700;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.02em;
   color: #F8FAFC;
+  white-space: nowrap;
 }
 
 .ver-pill {
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 600;
-  color: #9FF3F0;
-  background: rgba(0, 212, 216, 0.10);
-  border: 1px solid rgba(0, 212, 216, 0.30);
-  border-radius: 7px;
-  padding: 2px 8px;
+  color: #C7D2FE;
+  background: rgba(99, 102, 241, 0.14);
+  border: 1px solid rgba(99, 102, 241, 0.30);
+  border-radius: 6px;
+  padding: 1px 6px;
   letter-spacing: 0.02em;
 }
 
 .brand-tag {
-  font-size: 12.5px;
-  color: var(--mut);
-  margin-top: 2px;
+  display: none;
 }
+
+/* Inline Top Bar Navigation Tabs (Opus Clip Style) */
+.hdr-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: #111318;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 3px;
+  flex-shrink: 0;
+}
+
+.hdr-tab {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--sub);
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hdr-tab:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.hdr-tab.active {
+  background: #F8FAFC;
+  color: #09090B;
+}
+
+.hdr-tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--cyan-bright);
+  box-shadow: 0 0 8px rgba(129, 140, 248, 0.85);
+  display: inline-block;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+.hdr-tab-dot[hidden] { display: none !important; }
+.hdr-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  margin-left: 6px;
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.25);
+  color: #C7D2FE;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.hdr-tab.active .hdr-tab-badge {
+  background: rgba(9, 13, 24, 0.15);
+  color: #1E1B4B;
+}
+.hdr-tab-badge[hidden] { display: none !important; }
 
 .hdr-right {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 5px;
   justify-content: flex-end;
+  min-width: 0;
 }
 
 .stat-pill {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  height: 36px;
-  padding: 0 13px;
-  border-radius: var(--r-md);
-  background: rgba(16, 22, 35, 0.88);
-  border: 1px solid var(--line-bright);
-  font-size: 13px;
+  gap: 6px;
+  height: 29px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  background: #111318;
+  border: 1px solid var(--line);
+  font-size: 11.5px;
   font-weight: 500;
   color: var(--ink);
+  white-space: nowrap;
+  max-width: 195px;
+}
+
+.stat-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .stat-pill .dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--ok);
-  box-shadow: 0 0 8px rgba(16, 185, 129, 0.8);
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.7);
   flex-shrink: 0;
 }
 
 .stat-pill.busy .dot {
   background: var(--cyan-bright);
-  box-shadow: 0 0 10px rgba(0, 212, 216, 0.9);
+  box-shadow: 0 0 8px rgba(129, 140, 248, 0.85);
   animation: pulse 1.3s ease-in-out infinite;
 }
 
 .stat-pill.err .dot {
   background: var(--err);
-  box-shadow: 0 0 8px rgba(239, 68, 68, 0.85);
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.85);
 }
 
 .pill-icon-gold { color: #FBBF24; flex-shrink: 0; }
 
-.hdr-icon-btn {
-  width: 36px;
-  height: 36px;
-  padding: 0;
-  border-radius: var(--r-md);
+/* Interactive Header Popovers for Quick API Key & AI Fallback System */
+.hdr-pop-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.stat-pill-btn {
+  cursor: pointer;
+  font-family: var(--font);
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.stat-pill-btn:hover {
+  border-color: rgba(129, 140, 248, 0.45);
+  background: #171D30;
+}
+
+.stat-pill-btn.is-open {
+  border-color: rgba(129, 140, 248, 0.72);
+  background: #1A2138;
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.22);
+}
+
+.stat-pill-btn .pill-chev {
+  color: var(--mut);
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+
+.stat-pill-btn.is-open .pill-chev {
+  transform: rotate(180deg);
+  color: var(--cyan-bright);
+}
+
+.hdr-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  width: 348px;
+  max-width: calc(100vw - 24px);
+  z-index: 80;
+  background: linear-gradient(180deg, rgba(22, 27, 43, 0.98) 0%, rgba(12, 16, 28, 0.99) 100%);
+  border: 1px solid rgba(129, 140, 248, 0.34);
+  border-radius: 14px;
+  padding: 14px;
+  box-shadow: 0 22px 48px -12px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.hdr-popover[hidden] { display: none !important; }
+
+.pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pop-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #F8FAFC;
+}
+
+.pop-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #A5B4FC;
+  background: rgba(99, 102, 241, 0.16);
+  border: 1px solid rgba(129, 140, 248, 0.30);
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+
+.pop-field-lbl {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sub);
+}
+
+.pop-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pop-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.pop-btn-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pop-status {
+  font-size: 11.5px;
+  color: var(--sub);
+  background: var(--bg-in);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 9px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.pop-mode-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pop-mode-opt {
+  text-align: left;
+  width: 100%;
+  background: var(--bg-in);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 9px 11px;
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  font-family: var(--font);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.pop-mode-opt:hover {
+  border-color: rgba(148, 163, 184, 0.32);
+  background: #121728;
+}
+
+.pop-mode-opt.active {
+  border-color: rgba(129, 140, 248, 0.72);
+  background: rgba(99, 102, 241, 0.12);
+  box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.25);
+}
+
+.pop-mode-txt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pop-mode-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #F8FAFC;
+}
+
+.pop-mode-desc {
+  font-size: 11px;
+  color: var(--sub);
+  line-height: 1.35;
+}
+
+.pop-mode-check {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-bright);
+  flex-shrink: 0;
+  margin-top: 2px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(16, 22, 35, 0.88);
-  border: 1px solid var(--line-bright);
+}
+
+.pop-mode-opt.active .pop-mode-check {
+  background: #6366F1;
+  border-color: #A5B4FC;
+}
+
+.pop-mode-opt.active .pop-mode-check::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #FFFFFF;
+}
+
+.pop-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.hdr-update-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(99, 102, 241, 0.55);
+  background: linear-gradient(135deg, #4F46E5 0%, #6366F1 100%);
+  color: #FFFFFF;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 0 14px rgba(99, 102, 241, 0.40);
+  transition: transform 0.14s ease, filter 0.14s ease;
+}
+.hdr-update-btn:hover { transform: translateY(-1px); filter: brightness(1.08); }
+.hdr-update-btn.downloading { background: #312E81; cursor: wait; }
+.hdr-update-btn[hidden] { display: none !important; }
+
+.hdr-icon-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #111318;
+  border: 1px solid var(--line);
   color: var(--sub);
   cursor: pointer;
+  flex-shrink: 0;
   transition: 0.15s ease;
 }
 
 .hdr-icon-btn:hover {
   color: #fff;
-  border-color: rgba(0, 184, 217, 0.45);
+  border-color: var(--line-bright);
   background: var(--bg-hov);
 }
 
 .hdr-menu-btn:hover {
-  color: var(--cyan-bright);
-  border-color: rgba(20, 184, 166, 0.55);
-  background: rgba(20, 184, 166, 0.12);
+  color: #fff;
+  border-color: rgba(129, 140, 248, 0.45);
+  background: rgba(99, 102, 241, 0.14);
 }
 
 @keyframes pulse {
@@ -5427,24 +6815,24 @@ html, body {
   50% { opacity: 0.45; transform: scale(0.84); }
 }
 
-/* App Shell: Completely Hidden Overlay Navigation Sidebar + Full-Width Workspace */
+/* App Shell + Slide-Out Sidebar + Centered Opus Workspace */
 .app-shell {
   position: relative;
   z-index: 1;
   display: flex;
-  min-height: calc(100vh - 76px);
+  min-height: calc(100vh - 56px);
 }
 
 .sidebar {
   position: fixed;
-  top: 76px;
+  top: 56px;
   left: 0;
   bottom: 0;
-  width: 248px;
-  background: linear-gradient(180deg, rgba(11, 18, 32, 0.98) 0%, rgba(8, 13, 20, 0.98) 100%);
+  width: 236px;
+  background: rgba(12, 13, 18, 0.98);
   backdrop-filter: blur(18px);
   border-right: 1px solid var(--line-bright);
-  padding: 20px 14px 18px;
+  padding: 16px 12px 16px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -5466,139 +6854,111 @@ html, body {
 .nav-backdrop {
   display: none;
   position: fixed;
-  top: 76px;
+  top: 56px;
   left: 0;
   right: 0;
   bottom: 0;
-  background: rgba(3, 6, 12, 0.62);
+  background: rgba(0, 0, 0, 0.65);
   backdrop-filter: blur(2px);
   z-index: 65;
 }
 
-.app-shell.nav-open .nav-backdrop {
-  display: block;
-}
+.app-shell.nav-open .nav-backdrop { display: block; }
 
-.nav-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.nav-sep {
-  height: 1px;
-  background: var(--line);
-  margin: 10px 8px;
-}
+.nav-list { display: flex; flex-direction: column; gap: 4px; }
+.nav-sep { height: 1px; background: var(--line); margin: 8px; }
 
 .nav-item {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 11px;
   width: 100%;
-  min-height: 44px;
-  padding: 10px 14px;
+  min-height: 40px;
+  padding: 8px 12px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--sub);
-  border-radius: 11px;
+  border-radius: 9px;
   font-family: var(--font);
-  font-size: 14.5px;
+  font-size: 13.5px;
   font-weight: 500;
   cursor: pointer;
   text-align: left;
-  transition: background 180ms ease, color 180ms ease, border-color 180ms ease;
+  transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
 }
 
-.nav-item > span {
-  white-space: nowrap;
-  overflow: hidden;
-}
-
-.nav-item:hover {
-  background: rgba(20, 184, 166, 0.09);
-  color: #F8FAFC;
-}
+.nav-item > span { white-space: nowrap; overflow: hidden; }
+.nav-item:hover { background: rgba(255, 255, 255, 0.05); color: #F8FAFC; }
 
 .nav-item.active {
-  background: linear-gradient(95deg, rgba(20, 184, 166, 0.24) 0%, rgba(0, 212, 216, 0.14) 100%);
-  border-color: rgba(0, 212, 216, 0.48);
+  background: rgba(99, 102, 241, 0.16);
+  border-color: rgba(129, 140, 248, 0.35);
   color: #FFFFFF;
   font-weight: 600;
-  box-shadow: 0 8px 20px -12px rgba(20, 184, 166, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
-.nav-item.active svg {
-  color: var(--cyan-bright);
-  opacity: 1;
-}
-
-.nav-item svg {
-  width: 18px;
-  height: 18px;
-  flex-shrink: 0;
-  opacity: 0.9;
-}
+.nav-item.active svg { color: var(--cyan-bright); opacity: 1; }
+.nav-item svg { width: 17px; height: 17px; flex-shrink: 0; opacity: 0.88; }
 
 .sidebar-foot {
-  padding: 12px 10px 2px;
-  border-top: 1px solid rgba(148, 163, 184, 0.10);
+  padding: 10px 8px 2px;
+  border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
 .sb-ver-line {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  font-size: 13.5px;
+  gap: 6px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--sub);
-  white-space: nowrap;
 }
 
 .sb-ver-line .dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--ok);
-  box-shadow: 0 0 8px rgba(16, 185, 129, 0.8);
-  flex-shrink: 0;
 }
 
 .sb-enc-line {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--mut);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-height: 22px;
 }
 
-/* Main Full-Width Studio Workspace */
+/* Centered Studio Workspace (Proportional at both 1280x800 and 1920x1080) */
 .workspace {
+  position: relative;
+  z-index: 1;
   flex: 1;
   min-width: 0;
   width: 100%;
-  padding: 22px 26px 32px;
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 20px 24px 38px;
 }
 
 .view-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 18px;
+  margin-bottom: 16px;
   padding-bottom: 12px;
   border-bottom: 1px solid var(--line);
 }
 
 .view-bar h2 {
   margin: 0;
-  font-size: 21px;
+  font-size: 19px;
   font-weight: 700;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.02em;
 }
 
 .workspace[data-view="home"] .view-bar { display: none; }
@@ -5608,21 +6968,18 @@ html, body {
 .workspace[data-view="help"] .subview-only:not(#helpView) { display: none !important; }
 .workspace[data-view="about"] .subview-only:not(#aboutView) { display: none !important; }
 .workspace[data-view="outputs"] .subview-only:not(#outputsView) { display: none !important; }
+.workspace[data-view="processing"] .subview-only:not(#processingView) { display: none !important; }
+.workspace[data-view="moments"] .subview-only:not(#rev) { display: none !important; }
 .workspace[data-view="settings"] .subview-only,
 .workspace[data-view="library"] .subview-only { display: none !important; }
-.workspace:not([data-view="home"]):not([data-view="settings"]) #settingsGroup { display: none !important; }
+.workspace:not([data-view="settings"]) #settingsGroup { display: none !important; }
 .workspace:not([data-view="home"]):not([data-view="library"]) #out { display: none !important; }
 
-/* Two-Column Home Desktop Grid */
+/* Single-Column Studio Flow (clean vertical stack on Home) */
 .studio-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.04fr) minmax(0, 1fr);
-  gap: 20px;
-  align-items: stretch;
-}
-
-.workspace:not([data-view="home"]) .studio-grid {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
 .col-left, .col-right {
@@ -5632,97 +6989,105 @@ html, body {
   min-width: 0;
 }
 
-/* Centered Hero Section */
+/* Clean Compact Hero */
 .hero {
   text-align: center;
-  max-width: 920px;
-  margin: 0 auto 20px;
-  padding: 12px 16px 10px;
+  max-width: 760px;
+  margin: 2px auto 18px;
+  padding: 6px 12px 4px;
 }
 
 .hero-row {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 13px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
 .hero-play-ico {
-  width: 36px;
-  height: 36px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: rgba(99, 102, 241, 0.16);
+  border: 1px solid rgba(129, 140, 248, 0.35);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   color: var(--cyan-bright);
-  filter: drop-shadow(0 0 12px rgba(0, 212, 216, 0.50));
 }
 
 .hero h1 {
   margin: 0;
-  font-size: clamp(34px, 2.35vw, 42px);
-  font-weight: 700;
-  letter-spacing: -0.025em;
-  line-height: 1.15;
+  font-size: clamp(24px, 2.2vw, 30px);
+  font-weight: 750;
+  letter-spacing: -0.028em;
+  line-height: 1.18;
   color: #F8FAFC;
 }
 
 .hero h1 .accent-cyan {
-  background: linear-gradient(90deg, #14B8A6 0%, #00B8D9 55%, #00D4D8 100%);
+  background: linear-gradient(90deg, #A5B4FC 0%, #38BDF8 60%, #10B981 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
 }
 
 .hero p {
-  margin: 10px auto 0;
-  max-width: 680px;
+  margin: 6px auto 0;
+  max-width: 620px;
   color: var(--sub);
-  font-size: 15px;
-  line-height: 1.52;
+  font-size: 13.5px;
+  line-height: 1.45;
 }
 
-/* Glass-Elevated Cards */
+/* Clean Elevated Studio Cards (Unified Full-Width Proportions) */
 .panel {
-  background: linear-gradient(180deg, var(--bg-card-top) 0%, var(--bg-card) 100%);
-  backdrop-filter: blur(14px);
+  background: linear-gradient(180deg, rgba(22, 27, 43, 0.94) 0%, rgba(16, 20, 32, 0.97) 100%);
   border: 1px solid var(--line);
   border-radius: var(--r-xl);
-  padding: 18px 20px;
+  padding: 18px 22px;
   box-shadow: var(--shadow-card);
   min-width: 0;
+}
+
+.url-hero-card {
+  width: 100%;
+  margin: 0;
+  background: linear-gradient(180deg, rgba(26, 32, 52, 0.95) 0%, rgba(17, 21, 35, 0.98) 100%);
+  border-color: rgba(129, 140, 248, 0.24);
 }
 
 .sec-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .sec-title-wrap {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   min-width: 0;
 }
 
 .sec-ico {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--cyan);
+  color: var(--cyan-bright);
   flex-shrink: 0;
 }
 
 .sec-title {
   margin: 0;
-  font-size: 18.5px;
+  font-size: 16px;
   font-weight: 700;
   letter-spacing: -0.015em;
   color: #F8FAFC;
@@ -5731,13 +7096,13 @@ html, body {
 .sub-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
+  gap: 5px;
+  font-size: 11.5px;
   color: var(--sub);
-  background: rgba(10, 14, 23, 0.72);
+  background: rgba(255, 255, 255, 0.04);
   border: 1px solid var(--line);
   border-radius: var(--r-pill);
-  padding: 4px 11px;
+  padding: 3px 10px;
   white-space: nowrap;
 }
 
@@ -5747,20 +7112,16 @@ html, body {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
   flex-wrap: wrap;
 }
 
-.url-title-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
+.url-title-left { display: flex; align-items: center; gap: 8px; }
 
 .yt-badge-ico {
-  width: 24px;
-  height: 18px;
-  border-radius: 5px;
+  width: 22px;
+  height: 16px;
+  border-radius: 4px;
   background: #EF4444;
   color: #fff;
   display: inline-flex;
@@ -5770,8 +7131,8 @@ html, body {
 }
 
 .url-lbl {
-  font-size: 18px;
-  font-weight: 700;
+  font-size: 15px;
+  font-weight: 600;
   color: #F8FAFC;
   letter-spacing: -0.01em;
 }
@@ -5779,18 +7140,18 @@ html, body {
 .url-box {
   display: flex;
   align-items: center;
-  gap: 11px;
-  height: 52px;
+  gap: 10px;
+  height: 46px;
   background: var(--bg-in);
-  border: 1.5px solid var(--line-bright);
-  border-radius: 12px;
-  padding: 0 12px 0 16px;
+  border: 1px solid var(--line-bright);
+  border-radius: 10px;
+  padding: 0 10px 0 14px;
   transition: border-color 0.16s, box-shadow 0.16s;
 }
 
 .url-box:focus-within {
   border-color: var(--cyan);
-  box-shadow: 0 0 0 3px rgba(0, 184, 217, 0.18);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.18);
 }
 
 .url-box svg { color: var(--mut); flex-shrink: 0; }
@@ -5802,22 +7163,59 @@ html, body {
   background: transparent;
   color: #F8FAFC;
   font-family: var(--font);
-  font-size: 15px;
+  font-size: 14px;
   outline: none;
   padding: 0;
 }
 
 .url-box input::placeholder { color: var(--mut); }
+.prompt-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 5px 8px 5px 12px;
+  margin-top: 2px;
+}
+.prompt-row input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: #E2E8F0;
+  font-family: var(--font);
+  font-size: 13px;
+  outline: none;
+}
+.prompt-row input::placeholder { color: var(--mut); }
+.prompt-tag {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--cyan-bright);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.url-box input:-webkit-autofill,
+.url-box input:-webkit-autofill:hover,
+.url-box input:-webkit-autofill:focus {
+  -webkit-box-shadow: 0 0 0 1000px #0B0F1A inset !important;
+  -webkit-text-fill-color: #F8FAFC !important;
+  caret-color: #F8FAFC;
+  transition: background-color 5000s ease-in-out 0s;
+}
 
 .clear-btn {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
   border: 0;
   background: transparent;
   color: var(--mut);
   cursor: pointer;
-  font-size: 20px;
+  font-size: 18px;
   line-height: 1;
   display: inline-flex;
   align-items: center;
@@ -5825,32 +7223,33 @@ html, body {
   flex-shrink: 0;
 }
 
-.clear-btn:hover { background: rgba(148, 163, 184, 0.14); color: #F8FAFC; }
+.clear-btn:hover { background: rgba(255, 255, 255, 0.08); color: #F8FAFC; }
 
 .url-hints {
-  margin-top: 9px;
-  font-size: 12.5px;
+  margin-top: 8px;
+  font-size: 12px;
   color: var(--mut);
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 8px 14px;
   flex-wrap: wrap;
 }
 
-/* Primary Action Controls Row (Generate Shorts | Select Clips | Select Time | Cancel) */
+/* Primary Action Bar: Single Balanced Line */
 .action-bar {
   display: flex;
   align-items: center;
-  gap: 12px 14px;
+  gap: 10px;
   flex-wrap: wrap;
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px solid rgba(148, 163, 184, 0.10);
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
 }
 
 .ctrl-divider {
   width: 1px;
-  height: 36px;
+  height: 28px;
   background: var(--line);
   flex-shrink: 0;
 }
@@ -5859,93 +7258,109 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 9px;
-  height: 44px;
-  padding: 0 18px;
-  border-radius: 11px;
+  gap: 7px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 9px;
   font-family: var(--font);
-  font-size: 14.5px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   text-decoration: none;
   border: 1px solid transparent;
   white-space: nowrap;
-  transition: all 0.16s ease;
+  transition: all 0.15s ease;
 }
 
-.btn:disabled { opacity: 0.45; cursor: not-allowed; filter: none; box-shadow: none; }
+.btn:disabled { opacity: 0.42; cursor: not-allowed; filter: none; box-shadow: none; }
 
 .btn-primary {
-  height: 50px;
-  padding: 0 24px;
-  font-size: 15.5px;
+  height: 40px;
+  padding: 0 18px;
+  font-size: 13.5px;
   font-weight: 700;
-  border-radius: 12px;
-  background: linear-gradient(180deg, #19DDE0 0%, #00B8D9 100%);
-  color: #04131A;
-  border: 1px solid rgba(0, 212, 216, 0.55);
-  box-shadow: 0 8px 22px -12px rgba(0, 184, 217, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  border-radius: 10px;
+  background: linear-gradient(135deg, #6366F1 0%, #3B82F6 55%, #06B6D4 100%);
+  color: #FFFFFF;
+  border: 1px solid rgba(165, 180, 252, 0.45);
+  box-shadow: 0 6px 20px -6px rgba(99, 102, 241, 0.65);
 }
 
 .btn-primary:hover:not(:disabled) {
-  filter: brightness(1.06);
+  filter: brightness(1.09);
   transform: translateY(-1px);
-  box-shadow: 0 10px 24px -12px rgba(0, 212, 216, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+  box-shadow: 0 10px 26px -6px rgba(56, 189, 248, 0.65);
+}
+
+.btn-accent {
+  height: 40px;
+  padding: 0 18px;
+  font-size: 13.5px;
+  font-weight: 700;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #4F46E5 0%, #6366F1 100%);
+  color: #FFFFFF;
+  border: 1px solid rgba(165, 180, 252, 0.35);
+}
+
+.btn-accent:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
 }
 
 .btn-ghost {
-  background: rgba(15, 21, 34, 0.90);
+  background: rgba(255, 255, 255, 0.04);
   color: var(--ink);
   border-color: var(--line-bright);
 }
 
 .btn-ghost:hover:not(:disabled) {
-  background: var(--bg-hov);
-  border-color: rgba(0, 184, 217, 0.45);
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.24);
 }
 
 .btn-ok { background: var(--ok); color: #04130D; font-weight: 700; }
 .btn-warn { background: var(--warn); color: #191003; font-weight: 700; }
-.btn-sm { height: 36px; padding: 0 14px; font-size: 13.5px; border-radius: 9px; }
+.btn-sm { height: 32px; padding: 0 12px; font-size: 12.5px; border-radius: 8px; }
 
 /* Select Clips & Select Time Integrated Steppers */
 .seg-ctrl {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .seg-lbl-wrap {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 13.5px;
+  gap: 5px;
+  font-size: 12.5px;
   color: var(--sub);
   font-weight: 500;
   white-space: nowrap;
 }
 
-.seg-lbl-wrap svg { color: var(--cyan); flex-shrink: 0; }
+.seg-lbl-wrap svg { color: var(--cyan-bright); flex-shrink: 0; }
 
 .step-group {
   display: inline-flex;
   align-items: center;
-  height: 44px;
-  padding: 0 6px;
-  gap: 8px;
-  background: rgba(9, 13, 22, 0.86);
+  height: 36px;
+  padding: 0 4px;
+  gap: 6px;
+  background: var(--bg-in);
   border: 1px solid var(--line-bright);
-  border-radius: 11px;
+  border-radius: 9px;
 }
 
 .step-btn {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
   border: 1px solid var(--line);
-  background: rgba(24, 32, 48, 0.9);
+  background: #1A1E28;
   color: var(--ink);
-  font-size: 17px;
+  font-size: 15px;
   line-height: 1;
   cursor: pointer;
   display: inline-flex;
@@ -5953,65 +7368,138 @@ html, body {
   justify-content: center;
 }
 
-.step-btn:hover:not(:disabled) {
-  border-color: var(--cyan);
-  color: var(--cyan);
-}
-
+.step-btn:hover:not(:disabled) { border-color: var(--cyan); color: #fff; }
 .step-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 
 .seg-val {
-  font-size: 15px;
-  font-weight: 700;
-  min-width: 44px;
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 40px;
   text-align: center;
   font-variant-numeric: tabular-nums;
   color: var(--sub);
 }
 
-.seg-val b { color: #FFFFFF; font-size: 16px; }
+.seg-val b { color: #FFFFFF; font-size: 14px; }
 
 .compact-sel {
-  height: 44px;
-  min-width: 104px;
-  background-color: rgba(9, 13, 22, 0.86);
+  height: 36px;
+  min-width: 92px;
+  background-color: var(--bg-in);
   color: #F8FAFC;
   border: 1px solid var(--line-bright);
-  border-radius: 11px;
-  padding: 9px 12px;
+  border-radius: 9px;
+  padding: 4px 10px;
   font-family: var(--font);
-  font-size: 14.5px;
+  font-size: 13px;
   font-weight: 600;
-  line-height: 22px;
   outline: none;
   cursor: pointer;
 }
 
 .compact-sel:focus { border-color: var(--cyan); }
 
+/* Compact Home Progress Strip (aligned edge-to-edge with Studio cards) */
+.compact-proc {
+  width: 100%;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 18px;
+  background: linear-gradient(180deg, rgba(20, 25, 40, 0.94) 0%, rgba(14, 18, 30, 0.97) 100%);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow-card);
+}
+
+.compact-proc-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 0;
+  max-width: 300px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.compact-proc-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex-shrink: 0;
+}
+
+.compact-proc.busy .compact-proc-dot {
+  background: var(--cyan-bright);
+  box-shadow: 0 0 8px rgba(129, 140, 248, 0.8);
+  animation: pulse 1.3s ease-in-out infinite;
+}
+
+.compact-proc.err .compact-proc-dot { background: var(--err); }
+
+.compact-proc-track {
+  flex: 1;
+  min-width: 100px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-in);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.compact-proc-track > div {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #6366F1 0%, #38BDF8 100%);
+  border-radius: 999px;
+  transition: width 0.3s ease;
+}
+
+.compact-proc.ind .compact-proc-track > div {
+  width: 30% !important;
+  animation: ind 1.2s ease-in-out infinite;
+}
+
+.compact-proc-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.compact-proc-meta b { color: var(--ink); }
+
 .inline-alert {
-  margin-top: 12px;
-  padding: 10px 14px;
+  margin-top: 10px;
+  padding: 9px 13px;
   border-radius: var(--r-md);
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.10);
+  border: 1px solid rgba(245, 158, 11, 0.35);
   color: #FCD34D;
-  font-size: 13.5px;
+  font-size: 12.5px;
   font-weight: 500;
 }
 
-/* Three Settings Accordions (No Number Badges) */
+/* Settings Accordions (shown cleanly inside Settings Tab) */
 #settingsGroup {
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 12px;
 }
 
 .acc {
-  background: linear-gradient(180deg, var(--bg-card-top) 0%, var(--bg-card) 100%);
-  backdrop-filter: blur(12px);
+  background: var(--bg-card);
   border: 1px solid var(--line);
-  border-radius: var(--r-lg);
+  border-radius: var(--r-xl);
   overflow: hidden;
   box-shadow: var(--shadow-card);
 }
@@ -6022,22 +7510,22 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 54px;
-  padding: 13px 18px;
+  min-height: 50px;
+  padding: 12px 18px;
   cursor: pointer;
-  font-size: 15.5px;
+  font-size: 14.5px;
   font-weight: 600;
   color: #F1F5F9;
   user-select: none;
 }
 
 .acc summary::-webkit-details-marker { display: none; }
-.acc summary:hover { background: rgba(30, 41, 59, 0.42); }
+.acc summary:hover { background: rgba(255, 255, 255, 0.03); }
 
 .acc-title-wrap {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -6045,55 +7533,40 @@ html, body {
   width: 24px;
   height: 24px;
   border-radius: 7px;
-  background: rgba(0, 184, 217, 0.12);
-  color: var(--cyan);
+  background: rgba(99, 102, 241, 0.14);
+  color: var(--cyan-bright);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
 }
 
-.acc-ico.purple {
-  background: rgba(0, 184, 217, 0.12);
-  color: var(--cyan);
-}
+.acc-ico.purple { background: rgba(99, 102, 241, 0.14); color: var(--cyan-bright); }
+.acc-ico.teal { background: rgba(16, 185, 129, 0.15); color: #34D399; }
 
-.acc-ico.teal {
-  background: rgba(20, 184, 166, 0.16);
-  color: #2DD4BF;
-}
+.acc summary .chev { color: var(--mut); transition: transform 0.18s; display: inline-flex; }
+.acc[open] summary .chev { transform: rotate(180deg); color: var(--cyan-bright); }
 
-.acc summary .chev {
-  color: var(--mut);
-  transition: transform 0.18s;
-  display: inline-flex;
-}
-
-.acc[open] summary .chev { transform: rotate(180deg); color: var(--cyan); }
-
-.acc-body {
-  padding: 2px 18px 18px;
-  border-top: 1px solid var(--line);
-}
+.acc-body { padding: 4px 18px 18px; border-top: 1px solid var(--line); }
 
 .subsec-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
-  margin-top: 14px;
+  margin-top: 12px;
 }
 
 .cust-box {
-  background: rgba(8, 12, 21, 0.72);
+  background: var(--bg-in);
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   padding: 14px;
 }
 
 .cust-lbl {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 700;
-  color: var(--cyan);
+  color: var(--cyan-bright);
   text-transform: uppercase;
   letter-spacing: 0.06em;
   display: block;
@@ -6102,7 +7575,7 @@ html, body {
 
 .ctrl-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
   gap: 10px;
 }
 
@@ -6110,154 +7583,239 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--sub);
 }
 
 .ctrl span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 input, select {
-  background: var(--bg-in);
+  background: #14171F;
   color: var(--ink);
   border: 1px solid var(--line-bright);
   border-radius: var(--r-sm);
-  padding: 8px 10px;
+  padding: 7px 10px;
   font-family: var(--font);
-  font-size: 13.5px;
+  font-size: 13px;
   outline: none;
 }
 
 input:focus, select:focus { border-color: var(--cyan); }
-
 input[type="range"] { padding: 0; height: 22px; accent-color: var(--cyan); border: 0; background: transparent; }
-input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
+input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent); }
 
-.row {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  flex-wrap: wrap;
-  margin-top: 10px;
-}
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
 
 .logo-prev-box {
   display: flex;
   align-items: center;
   gap: 12px;
   margin-top: 12px;
-  background: var(--bg-in);
+  background: #14171F;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   padding: 10px 12px;
 }
 
-.logo-prev-box img { height: 34px; width: auto; max-width: 110px; object-fit: contain; }
+.logo-prev-box img { height: 32px; width: auto; max-width: 110px; object-fit: contain; }
 
 .notice {
   margin-top: 12px;
-  padding: 11px 14px;
+  padding: 10px 13px;
   border-radius: var(--r-md);
-  background: rgba(0, 184, 217, 0.08);
-  border: 1px solid rgba(0, 184, 217, 0.25);
+  background: rgba(99, 102, 241, 0.08);
+  border: 1px solid rgba(129, 140, 248, 0.25);
   color: var(--sub);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
-/* Ranked Moments & Live 1:1 PIP Preview (Right Column) */
+/* Opus Clip Dual-Pane Ranked Moments & Live 9:16 Stage */
 .mode-tag {
-  font-size: 12.5px;
+  font-size: 11.5px;
   font-weight: 600;
-  color: var(--cyan);
-  background: rgba(0, 184, 217, 0.12);
-  border: 1px solid rgba(0, 184, 217, 0.34);
+  color: #C7D2FE;
+  background: rgba(99, 102, 241, 0.14);
+  border: 1px solid rgba(99, 102, 241, 0.30);
   border-radius: var(--r-pill);
-  padding: 4px 11px;
+  padding: 3px 10px;
   white-space: nowrap;
 }
 
 .rev-empty {
-  background: rgba(8, 12, 21, 0.72);
+  background: var(--bg-in);
   border: 1px dashed var(--line-bright);
   border-radius: 12px;
-  padding: 36px 18px;
+  padding: 28px 18px;
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
-.rev-empty svg { color: var(--teal); opacity: 0.85; }
-.rev-empty-title { font-size: 15px; font-weight: 600; color: var(--ink); }
-.rev-empty-sub { font-size: 13px; color: var(--mut); max-width: 420px; line-height: 1.5; }
+.rev-empty svg { color: var(--cyan-bright); opacity: 0.85; width: 26px; height: 26px; }
+.rev-empty-title { font-size: 14px; font-weight: 600; color: var(--ink); }
+.rev-empty-sub { font-size: 12.5px; color: var(--mut); max-width: 460px; line-height: 1.45; }
 
 .rev-split {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
-  gap: 16px;
+  grid-template-columns: minmax(0, 1.25fr) 310px;
+  gap: 18px;
   align-items: start;
 }
 
 .peaks-list {
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  max-height: 310px;
+  gap: 8px;
+  max-height: 490px;
   overflow-y: auto;
   padding-right: 4px;
 }
 
 .pk-card {
-  background: rgba(8, 12, 21, 0.85);
+  background: var(--bg-in);
   border: 1px solid var(--line);
   border-radius: 11px;
-  padding: 11px 13px;
+  padding: 12px 14px;
   display: flex;
-  gap: 10px;
+  gap: 11px;
   align-items: flex-start;
   cursor: pointer;
-  transition: 0.14s ease;
+  transition: border-color 0.14s ease, background 0.14s ease;
 }
 
-.pk-card:hover { border-color: rgba(0, 184, 217, 0.45); background: rgba(15, 23, 42, 0.92); }
-.pk-card:has(input:checked) {
-  border-color: rgba(0, 212, 216, 0.55);
-  background: rgba(0, 212, 216, 0.06);
-  box-shadow: 0 0 0 1px rgba(0, 212, 216, 0.16);
+.pk-card:hover { border-color: rgba(255, 255, 255, 0.18); background: #13161E; }
+.pk-card:has(input:checked) { border-color: rgba(99, 102, 241, 0.40); }
+.pk-card.is-selected {
+  border-color: rgba(129, 140, 248, 0.72);
+  background: rgba(99, 102, 241, 0.09);
+  box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.25);
 }
 
 .pk-card input { margin-top: 3px; flex-shrink: 0; }
 
-.pk-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
-.pk-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.pk-time { font-weight: 700; font-size: 13.5px; color: #F8FAFC; }
+.pk-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.pk-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pk-time { font-weight: 700; font-size: 13px; color: #F8FAFC; }
+
+.pk-badges { display: inline-flex; align-items: center; gap: 6px; }
+.pk-dur-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sub);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-variant-numeric: tabular-nums;
+}
 
 .pk-score-badge {
   font-size: 11.5px;
   font-weight: 700;
-  color: #9FF3F0;
-  background: rgba(0, 212, 216, 0.10);
-  border: 1px solid rgba(0, 212, 216, 0.30);
+  color: #34D399;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.36);
   border-radius: 7px;
   padding: 2px 8px;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.pk-score-badge.mid {
+  color: #FCD34D;
+  background: rgba(245, 158, 11, 0.13);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+.pk-score-badge.lo {
+  color: var(--sub);
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--line-bright);
 }
 
-.pk-cat { color: var(--cyan); font-size: 12.5px; font-weight: 600; }
-.pk-sc { font-size: 11.5px; color: var(--mut); }
-.pk-snip { font-size: 12px; color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pk-cat { color: var(--cyan-bright); font-size: 12px; font-weight: 600; }
+.pk-sc { font-size: 11px; color: var(--mut); }
+.pk-snip {
+  font-size: 12px;
+  color: var(--sub);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 
 .rev-preview-col {
+  background: var(--bg-in);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
+.pv-seg-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  background: #141720;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 3px;
+}
+
+.pv-seg-btn {
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--sub);
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pv-seg-btn.active {
+  background: #232735;
+  color: #FFFFFF;
+}
+
+.pv-stage-916 {
+  background: #050608;
+  border: 1px solid var(--line-bright);
+  border-radius: 12px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.pv-stage-916 img {
+  width: 100%;
+  max-height: 360px;
+  aspect-ratio: 9 / 16;
+  object-fit: contain;
+  border-radius: 8px;
+  display: block;
+  background: #000;
+}
+
+.pv-stage-cap {
+  font-size: 11.5px;
+  color: var(--sub);
+  text-align: center;
+}
+
+.pv-facecam-pane[hidden], .pv-stage-916[hidden] { display: none !important; }
+
 #pv {
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
-  border-radius: 11px;
+  border-radius: 9px;
   overflow: hidden;
   border: 1px solid var(--line-bright);
   background: #04070D;
@@ -6266,14 +7824,14 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
 #pv img { width: 100%; height: 100%; object-fit: cover; display: block; }
 #box {
   position: absolute;
-  border: 2.5px solid var(--cyan-bright);
-  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.34);
+  border: 2px solid var(--cyan-bright);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.36);
   pointer-events: none;
 }
 .cam-extra-box {
   position: absolute;
-  border: 2px dashed #FF4D8D;
-  background: rgba(255, 77, 141, 0.08);
+  border: 2px dashed #F472B6;
+  background: rgba(244, 114, 182, 0.08);
   pointer-events: none;
 }
 .cam-extra-lbl {
@@ -6282,18 +7840,19 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
   left: 4px;
   font-size: 10px;
   font-weight: 700;
-  color: #FF4D8D;
-  background: rgba(5, 8, 15, 0.78);
+  color: #F472B6;
+  background: rgba(9, 9, 11, 0.82);
   padding: 1px 4px;
   border-radius: 4px;
 }
+
 .chat-peaks-box {
-  background: rgba(15, 23, 42, 0.72);
-  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: var(--bg-in);
+  border: 1px solid rgba(129, 140, 248, 0.25);
   border-radius: 10px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   margin-bottom: 12px;
-  font-size: 12.5px;
+  font-size: 12px;
 }
 .chat-pk-row {
   display: flex;
@@ -6301,79 +7860,49 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
   gap: 8px;
   align-items: center;
   padding: 4px 0;
-  border-top: 1px solid rgba(148, 163, 184, 0.12);
+  border-top: 1px solid var(--line);
 }
 .chat-pk-row:first-of-type { border-top: none; }
 .chat-rx-tag {
   display: inline-block;
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(255, 77, 141, 0.14);
-  border: 1px solid rgba(255, 77, 141, 0.35);
-  color: #fda4af;
+  background: rgba(244, 114, 182, 0.14);
+  border: 1px solid rgba(244, 114, 182, 0.35);
+  color: #F9A8D4;
   font-size: 11px;
 }
 
-.pv2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.pv-frame {
-  background: #05080F;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 5px;
-  text-align: center;
-}
-
-.pv-frame img { width: 100%; max-height: 155px; object-fit: contain; border-radius: 6px; display: block; background: #000; }
+.pv2 { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.pv-frame { background: #050608; border: 1px solid var(--line); border-radius: 9px; padding: 6px; text-align: center; }
+.pv-frame img { width: 100%; max-height: 360px; object-fit: contain; border-radius: 6px; display: block; background: #000; }
 .pv-frame span { display: block; font-size: 11.5px; color: var(--mut); margin-top: 4px; }
 
 .cam-coords-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
-  flex-wrap: wrap;
+  margin-top: 8px;
 }
+.cam-coords-row label { font-size: 11px; color: var(--sub); display: flex; flex-direction: column; gap: 2px; }
+.cam-coords-row input { width: 100%; padding: 4px 6px; font-size: 11.5px; }
 
-.cam-coords-row label {
-  font-size: 11.5px;
-  color: var(--sub);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.cam-coords-row input { width: 58px; padding: 5px 6px; font-size: 12px; }
-
-/* Processing Card (Right Column) */
+/* Processing View (Full Details + Console Output) */
+.proc-stack { display: flex; flex-direction: column; gap: 16px; }
 .proc-stats-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px;
-  padding: 13px 14px;
-  border-radius: 12px;
-  background: rgba(8, 12, 21, 0.78);
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-in);
   border: 1px solid var(--line);
 }
 
-.pstat {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.pstat-lbl {
-  font-size: 12px;
-  color: var(--mut);
-  font-weight: 500;
-  white-space: nowrap;
-}
-
+.pstat { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.pstat-lbl { font-size: 11.5px; color: var(--mut); font-weight: 500; white-space: nowrap; }
 .pstat-val {
-  font-size: clamp(13.5px, 1.05vw, 16px);
+  font-size: 14.5px;
   font-weight: 700;
   color: #F8FAFC;
   font-variant-numeric: tabular-nums;
@@ -6381,22 +7910,21 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-
-.pstat-val.cyan { color: var(--cyan); }
+.pstat-val.cyan { color: var(--cyan-bright); }
 
 #bar {
-  height: 10px;
-  background: #070B13;
+  height: 8px;
+  background: var(--bg-in);
   border-radius: var(--r-pill);
   overflow: hidden;
   border: 1px solid var(--line);
-  margin: 14px 0 12px;
+  margin: 12px 0 10px;
 }
 
 #bar > div {
   height: 100%;
   width: 0%;
-  background: linear-gradient(90deg, #00B8D9 0%, #00D4D8 100%);
+  background: linear-gradient(90deg, #6366F1 0%, #38BDF8 100%);
   border-radius: var(--r-pill);
   transition: width 0.35s ease;
 }
@@ -6408,33 +7936,28 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
   display: none;
   align-items: center;
   gap: 10px;
-  margin-bottom: 12px;
-  font-size: 12.5px;
+  margin-bottom: 10px;
+  font-size: 12px;
   color: var(--sub);
 }
 
 .clip-subbar .mini {
   flex: 1;
-  height: 6px;
+  height: 5px;
   background: var(--bg-in);
   border-radius: var(--r-pill);
   overflow: hidden;
   border: 1px solid var(--line);
 }
 
-.clip-subbar .mini i {
-  display: block;
-  height: 100%;
-  width: 0%;
-  background: var(--cyan);
-}
+.clip-subbar .mini i { display: block; height: 100%; width: 0%; background: var(--cyan-bright); }
 
-/* Circular Pipeline Stage Nodes */
+/* 13 Pipeline Stage Nodes */
 .steps-row {
   display: grid;
   grid-template-columns: repeat(13, minmax(0, 1fr));
   gap: 6px 4px;
-  margin: 10px 0 14px;
+  margin: 10px 0 12px;
   align-items: start;
 }
 
@@ -6442,17 +7965,17 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   text-align: center;
   min-width: 0;
 }
 
 .st-node {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
-  border: 1.5px solid rgba(148, 163, 184, 0.25);
-  background: rgba(12, 17, 28, 0.9);
+  border: 1.5px solid rgba(255, 255, 255, 0.18);
+  background: var(--bg-in);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -6461,91 +7984,56 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
   position: relative;
 }
 
-.st-node::after {
-  content: none;
-}
-
-.st-node svg {
-  display: none;
-  width: 13px;
-  height: 13px;
-}
+.st-node::after { content: none; }
+.st-node svg { display: none; width: 12px; height: 12px; }
 
 .st-lbl {
   font-size: 10px;
   line-height: 1.15;
-  letter-spacing: -0.02em;
   color: var(--mut);
   white-space: nowrap;
 }
 
-.st-chip.ok .st-node {
-  border-color: rgba(16, 185, 129, 0.72);
-  background: rgba(16, 185, 129, 0.16);
-  color: #34D399;
-}
-
+.st-chip.ok .st-node { border-color: rgba(16, 185, 129, 0.72); background: rgba(16, 185, 129, 0.16); color: #34D399; }
 .st-chip.ok .st-node::after { display: none; }
 .st-chip.ok .st-node svg { display: block; }
-.st-chip.ok .st-lbl { color: #CBD5E1; }
+.st-chip.ok .st-lbl { color: #D1D5DB; }
 
 .st-chip.act .st-node {
   border-color: var(--cyan-bright);
-  background: var(--cyan-bright);
-  box-shadow: 0 0 0 4px rgba(0, 212, 216, 0.16);
+  background: var(--accent);
+  box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.20);
 }
+.st-chip.act .st-lbl { color: #FFFFFF; font-weight: 700; }
 
-.st-chip.act .st-node::after {
-  background: #FFFFFF;
-  width: 8px;
-  height: 8px;
-}
-
-.st-chip.act .st-lbl {
-  color: #FFFFFF;
-  font-weight: 700;
-}
-
-/* 4-Column Hardware Telemetry Bar */
+/* Hardware Telemetry Bar */
 .hw-bar {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-  padding: 11px 13px;
-  border-radius: 12px;
-  background: rgba(8, 12, 21, 0.78);
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-in);
   border: 1px solid var(--line);
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
-.hw-item {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-
+.hw-item { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .hw-ico {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: rgba(30, 41, 59, 0.65);
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.05);
   color: var(--sub);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
 }
-
-.hw-txt {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.hw-lbl { font-size: 11.5px; color: var(--mut); line-height: 1.2; }
+.hw-txt { display: flex; flex-direction: column; min-width: 0; }
+.hw-lbl { font-size: 11px; color: var(--mut); line-height: 1.2; }
 .hw-val {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 700;
   color: #F8FAFC;
   font-variant-numeric: tabular-nums;
@@ -6554,57 +8042,37 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
   text-overflow: ellipsis;
 }
 
-.pipe-meta {
-  font-size: 13px;
-  color: var(--sub);
-  margin-bottom: 10px;
-}
+.pipe-meta { font-size: 12.5px; color: var(--sub); }
 
 /* Console Output */
-#logWrap {
-  background: rgba(7, 10, 18, 0.85);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  overflow: hidden;
-}
-
+.console-panel { padding: 0; overflow: hidden; }
+#logWrap { background: transparent; border: 0; border-radius: 0; overflow: hidden; }
 #logWrap summary {
   list-style: none;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 14px;
+  padding: 12px 18px;
   font-size: 14px;
   font-weight: 600;
   color: #E2E8F0;
   user-select: none;
 }
-
 #logWrap summary::-webkit-details-marker { display: none; }
-
-.log-sum-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.log-sum-left span.term {
-  color: var(--cyan);
-  font-family: var(--mono);
-  font-weight: 700;
-}
-
+#logWrap[open] summary svg { transform: rotate(180deg); }
+.log-sum-left { display: inline-flex; align-items: center; gap: 8px; }
+.log-sum-left span.term { color: var(--cyan-bright); font-family: var(--mono); font-weight: 700; }
 #log {
   margin: 0;
   border-top: 1px solid var(--line);
-  background: #050810;
-  padding: 11px 14px;
+  background: #060709;
+  padding: 12px 18px;
   font-family: var(--mono);
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: #86EFAC;
-  height: 136px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #A7F3D0;
+  height: 260px;
   overflow-y: auto;
   white-space: pre-wrap;
 }
@@ -6612,130 +8080,325 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
 /* Banners */
 .banner {
   border-radius: var(--r-lg);
-  padding: 13px 16px;
-  border: 1px solid rgba(0, 184, 217, 0.35);
-  background: rgba(15, 23, 42, 0.86);
+  padding: 11px 15px;
+  border: 1px solid rgba(129, 140, 248, 0.30);
+  background: var(--bg-card);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
 }
+.banner.warnbox { border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.08); color: #FCD34D; font-size: 12.5px; }
+.banner.approve { border-color: rgba(16, 185, 129, 0.40); background: rgba(16, 185, 129, 0.09); }
+.banner.errbox { border-color: rgba(239, 68, 68, 0.40); background: rgba(239, 68, 68, 0.08); }
 
-.banner.warnbox {
-  border-color: rgba(245, 158, 11, 0.40);
-  background: rgba(245, 158, 11, 0.08);
-  color: #FCD34D;
-  font-size: 13px;
-}
-
-.banner.approve {
-  border-color: rgba(20, 184, 166, 0.45);
-  background: rgba(20, 184, 166, 0.10);
-}
-
-.banner.errbox {
-  border-color: rgba(239, 68, 68, 0.45);
-  background: rgba(239, 68, 68, 0.08);
-}
-
-/* Exported Shorts Card */
+/* Exported Shorts + Featured 9:16 Player Stage */
 .export-bar {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--sub);
   margin-bottom: 12px;
 }
-
 .export-bar b { color: #F8FAFC; }
 
-.clips-grid {
+.out-stage-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 14px;
+  grid-template-columns: 330px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
 }
+.out-stage-grid.no-featured { grid-template-columns: 1fr; }
 
-.workspace[data-view="library"] .clips-grid {
-  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
-  gap: 16px;
-}
-
-.clip-card {
-  background: rgba(8, 12, 21, 0.86);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 9px;
-  min-width: 0;
-  overflow: hidden;
+.featured-player-card {
+  position: sticky;
+  top: 72px;
+  background: var(--bg-in);
+  border: 1px solid rgba(129, 140, 248, 0.30);
+  border-radius: 14px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  transition: border-color 0.16s ease, transform 0.16s ease;
+  gap: 10px;
+  box-shadow: 0 12px 30px -14px rgba(0, 0, 0, 0.8);
 }
+.featured-player-card[hidden] { display: none !important; }
+.featured-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
 
-.clip-card:hover {
-  border-color: rgba(0, 184, 217, 0.45);
-}
-
-.clip-thumb {
-  position: relative;
+.featured-video-box {
   width: 100%;
-  aspect-ratio: 3 / 4;
-  background: #04070D;
-  border-radius: 8px;
+  aspect-ratio: 9 / 16;
+  max-height: 410px;
+  background: #04060B;
+  border-radius: 10px;
   overflow: hidden;
+  border: 1px solid var(--line);
 }
 
-.workspace[data-view="library"] .clip-thumb {
-  aspect-ratio: 9 / 14;
-}
-
-.clip-thumb video {
+.featured-video-box video {
   width: 100%;
   height: 100%;
   object-fit: contain;
   display: block;
-  background: #04070D;
+  background: #04060B;
+}
+
+.featured-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.featured-head-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.featured-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #F8FAFC;
+  line-height: 1.3;
+}
+
+.featured-sub { font-size: 11.5px; color: var(--sub); }
+
+.pillars-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.pillar-box {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 5px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.pillar-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10.5px;
+  color: var(--sub);
+}
+.pillar-top b { color: #F8FAFC; font-variant-numeric: tabular-nums; }
+.pillar-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.pillar-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #6366F1 0%, #38BDF8 100%);
+}
+
+.featured-reason-box {
+  background: rgba(99, 102, 241, 0.08);
+  border: 1px solid rgba(129, 140, 248, 0.22);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: #CBD5E1;
+  line-height: 1.45;
+}
+.featured-reason-cat {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #38BDF8;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 3px;
+}
+.featured-quote {
+  margin-top: 5px;
+  font-size: 11.5px;
+  color: var(--sub);
+  font-style: italic;
+}
+
+.clips-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.workspace[data-view="library"] .clips-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(430px, 1fr));
+  gap: 12px;
+}
+
+.clip-card {
+  background: var(--bg-in);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  padding: 12px;
+  min-width: 0;
+  display: flex;
+  gap: 14px;
+  align-items: stretch;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.clip-card:hover {
+  border-color: rgba(148, 163, 184, 0.34);
+  background: #101524;
+}
+.clip-card.is-playing {
+  border-color: rgba(129, 140, 248, 0.72);
+  background: rgba(99, 102, 241, 0.08);
+  box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.28);
+}
+
+.clip-thumb-mini {
+  position: relative;
+  width: 72px;
+  height: 122px;
+  flex-shrink: 0;
+  background: #05070D;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+}
+
+.clip-thumb-mini video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+  background: #05070D;
+}
+
+.clip-thumb-play {
+  position: absolute;
+  inset: auto 0 6px 0;
+  margin: 0 auto;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: rgba(10, 13, 22, 0.80);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  color: #FFFFFF;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.clip-card.is-playing .clip-thumb-play {
+  background: #6366F1;
+  border-color: #A5B4FC;
+}
+
+.clip-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.clip-head-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.clip-rank-title {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+}
+
+.clip-rank-pill {
+  font-size: 11px;
+  font-weight: 700;
+  color: #A5B4FC;
+  background: rgba(99, 102, 241, 0.16);
+  border: 1px solid rgba(129, 140, 248, 0.30);
+  border-radius: 6px;
+  padding: 1px 6px;
+  flex-shrink: 0;
+}
+
+.clip-hook-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #F8FAFC;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clip-reason-txt {
+  font-size: 12.5px;
+  color: #CBD5E1;
+  line-height: 1.4;
+}
+
+.clip-cat-lbl {
+  color: #38BDF8;
+  font-weight: 600;
+}
+
+.clip-quote-txt {
+  font-size: 11.8px;
+  color: var(--sub);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .clip-foot-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.clip-foot-left {
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
   min-width: 0;
-  padding: 2px 2px 0;
 }
 
-.clip-txt {
-  min-width: 0;
-  flex: 1;
-}
+.clip-meta { font-size: 11px; color: var(--mut); }
 
-.clip-name {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: #F1F5F9;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.clip-meta {
-  font-size: 12px;
-  color: var(--mut);
-  margin-top: 2px;
+.clip-foot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .clip-dl-btn {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
-  background: rgba(20, 27, 42, 0.92);
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: #1A1E28;
   border: 1px solid var(--line-bright);
   color: var(--sub);
   display: inline-flex;
@@ -6743,239 +8406,83 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--cyan); }
   justify-content: center;
   text-decoration: none;
   flex-shrink: 0;
+  cursor: pointer;
   transition: 0.15s ease;
 }
 
-.clip-dl-btn:hover {
-  color: #FFFFFF;
-  border-color: var(--cyan);
-  background: rgba(0, 184, 217, 0.16);
-}
+.clip-dl-btn:hover { color: #FFFFFF; border-color: var(--cyan); background: rgba(99, 102, 241, 0.20); }
 
 .lib-cta-row {
   display: flex;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-top: 16px;
-}
-
-.lib-cta-row .btn { width: auto; min-width: 210px; height: 46px; padding: 0 22px; font-size: 14.5px; }
-.clip-gd-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--sub);
-  margin-bottom: 4px;
-}
-.clip-gd-row label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-}
-.gd-prog-box {
-  margin-top: 12px;
-  padding: 10px 14px;
-  border-radius: 10px;
-  background: rgba(15, 23, 42, 0.78);
-  border: 1px solid rgba(56, 189, 248, 0.30);
-  font-size: 12.5px;
-}
-.gd-bar {
-  height: 7px;
-  border-radius: 999px;
-  background: rgba(148, 163, 184, 0.18);
-  overflow: hidden;
-  margin: 7px 0;
-}
-.gd-bar > i {
-  display: block;
-  height: 100%;
-  width: 0%;
-  background: linear-gradient(90deg, var(--cyan), #34D399);
-  transition: width 0.2s ease;
-}
-.gd-link {
-  color: var(--cyan-bright);
-  text-decoration: underline;
-  font-weight: 600;
-}
-
-/* Batch Pills & History / Info Views */
-.batch-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 12px;
+  margin-top: 14px;
 }
 
+.lib-cta-row .btn { width: auto; height: 38px; padding: 0 16px; font-size: 13px; }
+.clip-gd-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--sub); margin-bottom: 2px; }
+.clip-gd-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.gd-prog-box { margin-top: 12px; padding: 10px 14px; border-radius: 10px; background: var(--bg-in); border: 1px solid rgba(129, 140, 248, 0.30); font-size: 12px; }
+.gd-bar { height: 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.10); overflow: hidden; margin: 7px 0; }
+.gd-bar > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #6366F1, #10B981); transition: width 0.2s ease; }
+.gd-link { color: var(--cyan-bright); text-decoration: underline; font-weight: 600; }
+
+/* Batch Pills, History & Info Views */
+.batch-strip { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .batch-pills { display: flex; gap: 6px; flex-wrap: wrap; }
-.b-chip {
-  font-size: 12px;
-  padding: 4px 10px;
-  border-radius: 8px;
+.b-chip { font-size: 11.5px; padding: 4px 10px; border-radius: 7px; background: var(--bg-in); border: 1px solid var(--line); color: var(--sub); cursor: pointer; }
+.b-chip.done { border-color: rgba(16, 185, 129, 0.45); color: #34D399; }
+.b-chip.run { border-color: var(--cyan-bright); color: var(--cyan-bright); }
+
+.hist-list { display: flex; flex-direction: column; gap: 10px; }
+.hist-row {
   background: var(--bg-in);
   border: 1px solid var(--line);
-  color: var(--sub);
-  cursor: pointer;
-}
-.b-chip.done { border-color: rgba(16, 185, 129, 0.45); color: #34D399; }
-.b-chip.run { border-color: var(--cyan); color: var(--cyan); }
-
-.hist-list { display: flex; flex-direction: column; gap: 12px; }
-
-.hist-row {
-  background: rgba(8, 12, 21, 0.86);
-  border: 1px solid var(--line);
-  border-radius: 13px;
-  padding: 16px 18px;
+  border-radius: 12px;
+  padding: 14px 16px;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 14px 20px;
+  gap: 12px 18px;
   flex-wrap: wrap;
-  transition: border-color 0.16s ease, background 0.16s ease;
+  transition: border-color 0.16s ease;
 }
-
-.hist-row:hover {
-  border-color: rgba(20, 184, 166, 0.42);
-  background: rgba(11, 17, 29, 0.92);
-}
-
-.hist-main {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  flex: 1 1 420px;
-}
-
-.hist-head-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.hist-title {
-  font-weight: 700;
-  font-size: 16px;
-  color: #F8FAFC;
-  line-height: 1.3;
-}
-
-.hist-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 700;
-  padding: 3px 10px;
-  border-radius: var(--r-pill);
-  border: 1px solid transparent;
-  letter-spacing: 0.01em;
-}
-
-.hist-status::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.hist-status.completed {
-  background: rgba(20, 184, 166, 0.14);
-  border-color: rgba(20, 184, 166, 0.44);
-  color: #2DD4BF;
-}
-
-.hist-status.failed {
-  background: rgba(239, 68, 68, 0.14);
-  border-color: rgba(239, 68, 68, 0.44);
-  color: #F87171;
-}
-
-.hist-status.cancelled {
-  background: rgba(245, 158, 11, 0.14);
-  border-color: rgba(245, 158, 11, 0.44);
-  color: #FCD34D;
-}
-
-.hist-url {
-  font-size: 13px;
-  font-family: var(--mono);
-  color: var(--cyan);
-  text-decoration: none;
-  word-break: break-all;
-}
-
+.hist-row:hover { border-color: var(--line-bright); }
+.hist-main { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1 1 380px; }
+.hist-head-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hist-title { font-weight: 700; font-size: 14.5px; color: #F8FAFC; line-height: 1.3; }
+.hist-status { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 700; padding: 2px 9px; border-radius: var(--r-pill); border: 1px solid transparent; }
+.hist-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.hist-status.completed { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.40); color: #34D399; }
+.hist-status.failed { background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.40); color: #F87171; }
+.hist-status.cancelled { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.40); color: #FCD34D; }
+.hist-url { font-size: 12px; font-family: var(--mono); color: var(--cyan-bright); text-decoration: none; word-break: break-all; }
 a.hist-url:hover { text-decoration: underline; }
 span.hist-url { color: var(--sub); }
-
-.hist-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px 16px;
-  flex-wrap: wrap;
-  font-size: 13px;
-  color: var(--mut);
-}
-
+.hist-meta { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; font-size: 12px; color: var(--mut); }
 .hist-meta b { color: var(--ink); font-weight: 600; }
+.hist-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0; }
 
-.hist-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  flex-shrink: 0;
-}
-
-.btn-teal-ghost {
-  background: rgba(20, 184, 166, 0.10);
-  color: #5EEAD4;
-  border-color: rgba(20, 184, 166, 0.42);
-}
-
-.btn-teal-ghost:hover:not(:disabled) {
-  background: rgba(20, 184, 166, 0.20);
-  border-color: var(--cyan-bright);
-  color: #FFFFFF;
-}
-
-.btn-danger-ghost {
-  background: rgba(239, 68, 68, 0.08);
-  color: #FCA5A5;
-  border-color: rgba(239, 68, 68, 0.36);
-}
-
-.btn-danger-ghost:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.20);
-  border-color: rgba(239, 68, 68, 0.72);
-  color: #FFFFFF;
-}
+.btn-teal-ghost { background: rgba(16, 185, 129, 0.10); color: #34D399; border-color: rgba(16, 185, 129, 0.35); }
+.btn-teal-ghost:hover:not(:disabled) { background: rgba(16, 185, 129, 0.20); color: #FFFFFF; }
+.btn-danger-ghost { background: rgba(239, 68, 68, 0.08); color: #FCA5A5; border-color: rgba(239, 68, 68, 0.34); }
+.btn-danger-ghost:hover:not(:disabled) { background: rgba(239, 68, 68, 0.20); border-color: rgba(239, 68, 68, 0.65); color: #FFFFFF; }
 
 .hist-empty {
-  background: rgba(8, 12, 21, 0.75);
+  background: var(--bg-in);
   border: 1px dashed var(--line-bright);
-  border-radius: 14px;
-  padding: 44px 20px;
+  border-radius: 12px;
+  padding: 36px 20px;
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
-
-.hist-empty svg { color: var(--teal); opacity: 0.75; }
-.hist-empty-title { font-size: 16.5px; font-weight: 600; color: var(--ink); }
-.hist-empty-sub { font-size: 13.5px; color: var(--mut); max-width: 440px; }
+.hist-empty svg { color: var(--cyan-bright); opacity: 0.75; }
+.hist-empty-title { font-size: 15px; font-weight: 600; color: var(--ink); }
+.hist-empty-sub { font-size: 12.5px; color: var(--mut); max-width: 440px; }
 
 .outputs-filter-bar {
   display: flex;
@@ -6983,21 +8490,21 @@ span.hist-url { color: var(--sub); }
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  padding: 11px 14px;
-  margin-bottom: 14px;
-  border-radius: 11px;
-  background: rgba(20, 184, 166, 0.10);
-  border: 1px solid rgba(0, 212, 216, 0.38);
-  font-size: 13.5px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: rgba(99, 102, 241, 0.10);
+  border: 1px solid rgba(129, 140, 248, 0.35);
+  font-size: 13px;
   color: var(--ink);
 }
 
-/* Graphite + Teal Confirmation Dialog */
+/* Modals */
 .modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: rgba(3, 6, 12, 0.76);
+  background: rgba(0, 0, 0, 0.76);
   backdrop-filter: blur(6px);
   display: flex;
   align-items: center;
@@ -7007,522 +8514,135 @@ span.hist-url { color: var(--sub); }
 
 .modal-card {
   width: 100%;
-  max-width: 460px;
-  background: linear-gradient(180deg, #131B29 0%, #0B101A 100%);
-  border: 1px solid rgba(0, 212, 216, 0.34);
-  border-radius: 16px;
+  max-width: 450px;
+  background: #141720;
+  border: 1px solid var(--line-bright);
+  border-radius: 14px;
   padding: 22px 24px;
-  box-shadow: 0 24px 60px -16px rgba(0, 0, 0, 0.92), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  box-shadow: 0 24px 60px -16px rgba(0, 0, 0, 0.92);
 }
 
-.modal-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  margin-bottom: 12px;
-}
+.modal-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
+.modal-ico { width: 36px; height: 36px; border-radius: 9px; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.38); color: #F87171; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.modal-title { margin: 0; font-size: 16.5px; font-weight: 700; color: #F8FAFC; line-height: 1.35; }
+.modal-sub { margin: 0 0 18px; font-size: 13px; color: var(--sub); line-height: 1.5; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
 
-.modal-ico {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  background: rgba(239, 68, 68, 0.14);
-  border: 1px solid rgba(239, 68, 68, 0.38);
-  color: #F87171;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
+.info-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.info-tile { background: var(--bg-in); border: 1px solid var(--line); border-radius: 12px; padding: 15px; }
+.info-tile h3 { margin: 0 0 6px; font-size: 14.5px; color: var(--cyan-bright); }
+.info-tile p { margin: 0; font-size: 13px; color: var(--sub); line-height: 1.5; }
 
-.modal-title {
-  margin: 0;
-  font-size: 17.5px;
-  font-weight: 700;
-  color: #F8FAFC;
-  line-height: 1.35;
-}
-
-.modal-sub {
-  margin: 0 0 18px;
-  font-size: 13.5px;
-  color: var(--sub);
-  line-height: 1.55;
-}
-
-.modal-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-}
-
-.info-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-  gap: 14px;
-}
-
-.info-tile {
-  background: rgba(8, 12, 21, 0.78);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 16px;
-}
-
-.info-tile h3 { margin: 0 0 8px; font-size: 16px; color: var(--cyan); }
-.info-tile p { margin: 0; font-size: 14px; color: var(--sub); line-height: 1.55; }
-
-/* About Page: 3-Section System & AI Summary */
-.about-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
-  align-items: stretch;
-}
-
-.about-card {
-  background: rgba(10, 17, 28, 0.86);
-  border: 1px solid var(--line);
-  border-radius: 13px;
-  padding: 18px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  min-width: 0;
-  transition: border-color 0.16s ease;
-}
-
-.about-card:hover {
-  border-color: rgba(0, 212, 216, 0.36);
-}
-
-.about-card-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--line);
-}
-
-.about-card-ico {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  background: rgba(0, 184, 217, 0.12);
-  border: 1px solid rgba(0, 212, 216, 0.28);
-  color: var(--cyan-bright);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.about-card-head h3 {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 700;
-  color: #F4F7FB;
-}
-
-.about-kv-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.about-kv {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 12px;
-  padding: 9px 0;
-  border-bottom: 1px solid rgba(122, 142, 170, 0.09);
-  font-size: 13.5px;
-}
-
+/* About Page */
+.about-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; align-items: stretch; }
+.about-card { background: var(--bg-in); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.about-card:hover { border-color: var(--line-bright); }
+.about-card-head { display: flex; align-items: center; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.about-card-ico { width: 28px; height: 28px; border-radius: 7px; background: rgba(99, 102, 241, 0.14); border: 1px solid rgba(129, 140, 248, 0.30); color: var(--cyan-bright); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.about-card-head h3 { margin: 0; font-size: 15px; font-weight: 700; color: #F8FAFC; }
+.about-kv-list { display: flex; flex-direction: column; }
+.about-kv { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; }
 .about-kv:last-child { border-bottom: 0; padding-bottom: 0; }
 .about-kv:first-child { padding-top: 0; }
+.about-k { color: var(--sub); flex-shrink: 0; }
+.about-v { color: var(--ink); font-weight: 600; text-align: right; word-break: break-word; }
+.about-v.mono { font-size: 12px; font-weight: 500; }
 
-.about-k {
-  color: var(--sub);
-  flex-shrink: 0;
-}
+.about-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: var(--r-pill); font-size: 11.5px; font-weight: 600; border: 1px solid transparent; }
+.about-pill.ok { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.40); color: #34D399; }
+.about-pill.teal { background: rgba(99, 102, 241, 0.14); border-color: rgba(129, 140, 248, 0.36); color: #C7D2FE; }
+.about-pill.warn { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.40); color: #FCD34D; }
+.about-pill.mut { background: rgba(255, 255, 255, 0.06); border-color: var(--line-bright); color: var(--sub); }
 
-.about-v {
-  color: var(--ink);
-  font-weight: 600;
-  text-align: right;
-  word-break: break-word;
-}
-
-.about-v.mono { font-size: 12.5px; font-weight: 500; }
-
-.about-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 10px;
-  border-radius: var(--r-pill);
-  font-size: 12px;
-  font-weight: 600;
-  border: 1px solid transparent;
-}
-
-.about-pill.ok {
-  background: rgba(16, 185, 129, 0.14);
-  border-color: rgba(16, 185, 129, 0.42);
-  color: #34D399;
-}
-
-.about-pill.teal {
-  background: rgba(0, 212, 216, 0.12);
-  border-color: rgba(0, 212, 216, 0.36);
-  color: #9FF3F0;
-}
-
-.about-pill.warn {
-  background: rgba(245, 158, 11, 0.14);
-  border-color: rgba(245, 158, 11, 0.42);
-  color: #FCD34D;
-}
-
-.about-pill.mut {
-  background: rgba(113, 128, 150, 0.14);
-  border-color: rgba(113, 128, 150, 0.34);
-  color: var(--sub);
-}
-
-.about-privacy-box {
-  margin-top: auto;
-  padding: 12px 14px;
-  border-radius: 10px;
-  background: rgba(0, 184, 217, 0.08);
-  border: 1px solid rgba(0, 212, 216, 0.26);
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--sub);
-}
-
-.about-privacy-box strong {
-  display: block;
-  color: var(--cyan-bright);
-  font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin-bottom: 4px;
-}
-
-@media (max-width: 1240px) {
-  .about-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-
-@media (max-width: 820px) {
-  .about-grid { grid-template-columns: 1fr; }
-}
+.about-privacy-box { margin-top: auto; padding: 11px 13px; border-radius: 10px; background: rgba(99, 102, 241, 0.08); border: 1px solid rgba(129, 140, 248, 0.25); font-size: 12.5px; line-height: 1.5; color: var(--sub); }
+.about-privacy-box strong { display: block; color: var(--cyan-bright); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 3px; }
 
 .mut { color: var(--mut); }
-.warn { color: var(--warn); font-size: 12.5px; }
+.warn { color: var(--warn); font-size: 12px; }
 .mono { font-family: var(--mono); }
 
-
-/* ===== v3.0.0 Premium Layer: Console, Stages, Loading, Outputs, Drawer ===== */
-.workspace[data-view="home"] #out { margin-top: 20px; }
-.console-panel { padding: 0; overflow: hidden; }
-.console-panel:has(#logWrap[open]) { flex: 1; display: flex; flex-direction: column; }
-.console-panel #logWrap { border: 0; border-radius: 0; background: transparent; }
-.console-panel #logWrap[open] { flex: 1; display: flex; flex-direction: column; }
-.console-panel #logWrap summary { padding: 14px 20px; font-size: 15px; }
-.console-panel #logWrap[open] summary svg { transform: rotate(180deg); }
-.console-panel #log { flex: 1; min-height: 220px; max-height: 520px; height: auto; background: #060B12; padding: 12px 20px; font-size: 12.5px; line-height: 1.65; color: #A7F3E4; }
+/* Stage Badges & Outputs Table */
 .btn-primary.is-loading svg { display: none; }
-.btn-primary.is-loading::before {
-  content: "";
-  width: 15px;
-  height: 15px;
-  border-radius: 50%;
-  border: 2px solid rgba(4, 19, 26, 0.3);
-  border-top-color: #04131A;
-  animation: spin 0.8s linear infinite;
-}
+.btn-primary.is-loading::before { content: ""; width: 14px; height: 14px; border-radius: 50%; border: 2px solid rgba(9, 9, 11, 0.25); border-top-color: #09090B; animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.st-num { font-style: normal; font-size: 10px; font-weight: 600; color: var(--mut); font-variant-numeric: tabular-nums; }
+.st-num { font-style: normal; font-size: 9.5px; font-weight: 600; color: var(--mut); font-variant-numeric: tabular-nums; }
 .st-chip.ok .st-num { display: none; }
-.st-chip.act .st-num { color: #04131A; font-weight: 700; }
+.st-chip.act .st-num { color: #FFFFFF; font-weight: 700; }
 .st-chip.fail .st-node { border-color: rgba(239, 68, 68, 0.7); background: rgba(239, 68, 68, 0.16); }
 .st-chip.fail .st-num { color: #F87171; }
 .st-chip.fail .st-lbl { color: #FCA5A5; }
-.out-path-row { font-size: 13px; color: var(--sub); margin-bottom: 12px; }
+.out-path-row { font-size: 12.5px; color: var(--sub); margin-bottom: 12px; }
 .out-path-row .mono { color: var(--ink); }
-.out-table { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
-.out-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 86px 150px 140px 54px auto;
-  gap: 12px;
-  align-items: center;
-  padding: 10px 14px;
-  border-top: 1px solid var(--line);
-  font-size: 13px;
-  color: var(--sub);
-}
+.out-table { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
+.out-row { display: grid; grid-template-columns: minmax(0, 1fr) 86px 150px 140px 54px auto; gap: 12px; align-items: center; padding: 9px 14px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--sub); }
 .out-row:first-child { border-top: 0; }
-.out-row.head { background: rgba(10, 17, 28, 0.9); font-size: 12px; color: var(--mut); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
-.out-row:not(.head):hover { background: rgba(0, 212, 216, 0.04); }
+.out-row.head { background: var(--bg-in); font-size: 11.5px; color: var(--mut); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+.out-row:not(.head):hover { background: rgba(255, 255, 255, 0.03); }
 .out-name { color: var(--ink); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .out-acts { display: flex; gap: 6px; justify-content: flex-end; }
 .tag-yes { color: #34D399; }
 .tag-no { color: var(--mut); }
 
-.clip-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: var(--r-pill);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  width: fit-content;
-  margin-top: 4px;
-}
-.clip-badge.temp {
-  background: rgba(245, 158, 11, 0.13);
-  border: 1px solid rgba(245, 158, 11, 0.35);
-  color: #FCD34D;
-}
-.clip-badge.saved {
-  background: rgba(16, 185, 129, 0.14);
-  border: 1px solid rgba(16, 185, 129, 0.4);
-  color: #34D399;
-}
-.clip-badge .b-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  flex-shrink: 0;
-}
-.save-toast {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 11px 14px;
-  margin-bottom: 12px;
-  border-radius: 11px;
-  background: rgba(16, 185, 129, 0.11);
-  border: 1px solid rgba(16, 185, 129, 0.36);
-  color: #D1FAE5;
-  font-size: 13px;
-}
-.save-toast-path {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: #9FF3F0;
-  word-break: break-all;
-}
-.temp-policy-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: var(--r-pill);
-  background: rgba(0, 184, 217, 0.1);
-  border: 1px solid rgba(0, 212, 216, 0.25);
-  color: #9FF3F0;
-  font-size: 12px;
-  font-weight: 500;
-}
+.clip-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: var(--r-pill); font-size: 10.5px; font-weight: 600; width: fit-content; margin-top: 3px; }
+.clip-badge.temp { background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.34); color: #FCD34D; }
+.clip-badge.saved { background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.38); color: #34D399; }
+.clip-badge .b-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
+.save-toast { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; margin-bottom: 12px; border-radius: 10px; background: rgba(16, 185, 129, 0.11); border: 1px solid rgba(16, 185, 129, 0.36); color: #D1FAE5; font-size: 12.5px; }
+.save-toast-path { font-family: var(--mono); font-size: 11.5px; color: #A7F3D0; word-break: break-all; }
+.temp-policy-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: var(--r-pill); background: rgba(255, 255, 255, 0.05); border: 1px solid var(--line); color: var(--sub); font-size: 11.5px; font-weight: 500; }
 
 /* 7-Step Interactive Tutorial Modal */
-.tut-modal-card {
-  width: min(580px, 94vw);
-  background: linear-gradient(170deg, rgba(16, 25, 40, 0.98) 0%, rgba(10, 16, 28, 0.99) 100%);
-  border: 1px solid rgba(0, 212, 216, 0.35);
-  border-radius: 18px;
-  padding: 24px 26px 22px;
-  box-shadow: 0 28px 64px -18px rgba(0, 0, 0, 0.92), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-.tut-top-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-.tut-step-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: #9FF3F0;
-  background: rgba(0, 212, 216, 0.12);
-  border: 1px solid rgba(0, 212, 216, 0.34);
-  padding: 4px 11px;
-  border-radius: var(--r-pill);
-}
-.tut-close-x {
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--sub);
-  font-size: 18px;
-  line-height: 1;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
+.tut-modal-card { width: min(540px, 94vw); background: #141720; border: 1px solid var(--line-bright); border-radius: 16px; padding: 22px 24px 20px; box-shadow: 0 28px 64px -18px rgba(0, 0, 0, 0.92); display: flex; flex-direction: column; gap: 14px; }
+.tut-top-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.tut-step-pill { display: inline-flex; align-items: center; gap: 8px; font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #C7D2FE; background: rgba(99, 102, 241, 0.16); border: 1px solid rgba(129, 140, 248, 0.34); padding: 3px 10px; border-radius: var(--r-pill); }
+.tut-close-x { width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.03); color: var(--sub); font-size: 17px; line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
 .tut-close-x:hover { color: var(--ink); border-color: var(--line-bright); }
-.tut-progress-track {
-  width: 100%;
-  height: 5px;
-  border-radius: var(--r-pill);
-  background: rgba(148, 163, 184, 0.14);
-  overflow: hidden;
-}
-.tut-progress-fill {
-  height: 100%;
-  width: 14%;
-  background: linear-gradient(90deg, var(--cyan), var(--cyan-bright));
-  border-radius: var(--r-pill);
-  transition: width 220ms ease;
-}
-.tut-dots {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-.tut-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  border: 0;
-  padding: 0;
-  background: rgba(148, 163, 184, 0.25);
-  cursor: pointer;
-  transition: transform 160ms ease, background 160ms ease;
-}
-.tut-dot.active {
-  background: var(--cyan-bright);
-  transform: scale(1.28);
-  box-shadow: 0 0 10px rgba(0, 212, 216, 0.65);
-}
-.tut-dot.done { background: rgba(0, 212, 216, 0.55); }
-.tut-hero-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 14px;
-}
-.tut-ico-box {
-  width: 48px;
-  height: 48px;
-  border-radius: 13px;
-  background: linear-gradient(145deg, rgba(0, 184, 217, 0.18), rgba(0, 212, 216, 0.06));
-  border: 1px solid rgba(0, 212, 216, 0.34);
-  color: var(--cyan-bright);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-.tut-title {
-  margin: 0 0 6px;
-  font-size: 20px;
-  font-weight: 700;
-  color: #F8FAFC;
-  letter-spacing: -0.015em;
-}
-.tut-desc {
-  margin: 0;
-  font-size: 14px;
-  line-height: 1.58;
-  color: var(--sub);
-}
-.tut-tip-box {
-  padding: 12px 14px;
-  border-radius: 11px;
-  background: rgba(10, 17, 28, 0.85);
-  border: 1px solid var(--line-bright);
-  font-size: 13px;
-  line-height: 1.5;
-  color: #CBD5E1;
-}
-.tut-tip-box strong {
-  color: var(--cyan-bright);
-  font-weight: 600;
-}
-.tut-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding-top: 6px;
-  border-top: 1px solid var(--line);
-}
-.tut-nav-btns {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
+.tut-progress-track { width: 100%; height: 4px; border-radius: var(--r-pill); background: rgba(255, 255, 255, 0.10); overflow: hidden; }
+.tut-progress-fill { height: 100%; width: 14%; background: linear-gradient(90deg, #6366F1, #38BDF8); border-radius: var(--r-pill); transition: width 220ms ease; }
+.tut-dots { display: flex; align-items: center; gap: 6px; }
+.tut-dot { width: 7px; height: 7px; border-radius: 50%; border: 0; padding: 0; background: rgba(255, 255, 255, 0.22); cursor: pointer; transition: transform 160ms ease, background 160ms ease; }
+.tut-dot.active { background: var(--cyan-bright); transform: scale(1.28); }
+.tut-dot.done { background: rgba(129, 140, 248, 0.55); }
+.tut-hero-row { display: flex; align-items: flex-start; gap: 12px; }
+.tut-ico-box { width: 42px; height: 42px; border-radius: 11px; background: rgba(99, 102, 241, 0.15); border: 1px solid rgba(129, 140, 248, 0.34); color: var(--cyan-bright); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.tut-title { margin: 0 0 5px; font-size: 18px; font-weight: 700; color: #F8FAFC; letter-spacing: -0.015em; }
+.tut-desc { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--sub); }
+.tut-tip-box { padding: 11px 13px; border-radius: 10px; background: var(--bg-in); border: 1px solid var(--line-bright); font-size: 12.5px; line-height: 1.48; color: #D1D5DB; }
+.tut-tip-box strong { color: var(--cyan-bright); font-weight: 600; }
+.tut-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 6px; border-top: 1px solid var(--line); }
+.tut-nav-btns { display: flex; align-items: center; gap: 8px; }
 
-/* 1366x768 & Medium Desktop Refinement */
-@media (max-width: 1480px) {
-  .app-header { padding: 10px 20px; }
-  .brand-logo { height: 46px; width: 46px; border-radius: 10px; }
-  .workspace { padding: 18px 20px 26px; }
-  .studio-grid { grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr); gap: 16px; }
+/* Responsive Refinements */
+@media (max-width: 1180px) {
+  .workspace { padding: 16px 18px 28px; }
   .steps-row { grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px 4px; }
-  .proc-stats-grid { padding: 11px 12px; }
+  .about-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
-@media (max-width: 1400px) {
+@media (max-width: 980px) {
+  .hdr-opt, .hdr-tabs { display: none !important; }
   .rev-split { grid-template-columns: 1fr; }
-}
-
-@media (max-width: 1120px) {
-  .studio-grid { grid-template-columns: 1fr; align-items: start; }
-  .console-panel:has(#logWrap[open]) { flex: none; }
-  .console-panel #log { height: 175px; min-height: 175px; max-height: none; }
-  .rev-split { grid-template-columns: 1fr; }
-  .steps-row { grid-template-columns: repeat(7, minmax(0, 1fr)); }
-}
-
-@media (max-width: 960px) {
-  .app-header { padding: 10px 14px; flex-wrap: nowrap; }
-  .hdr-opt { display: none !important; }
-  .app-shell { flex-direction: column; }
-  .brand-logo { height: 42px; width: 42px; border-radius: 10px; }
-  .workspace { padding: 16px; }
+  .out-stage-grid { grid-template-columns: 1fr; }
+  .featured-player-card { position: static; }
   .subsec-grid { grid-template-columns: 1fr; }
   .out-row { grid-template-columns: minmax(0, 1fr) 80px auto; }
   .out-row > .oc-hide { display: none; }
 }
 
-@media (max-width: 680px) {
-  .brand-tag, .brand-divider { display: none; }
+@media (max-width: 720px) {
+  .workspace { padding: 14px; }
+  .compact-proc { flex-wrap: wrap; }
   .proc-stats-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .hw-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .brand-logo { height: 36px; width: 36px; border-radius: 8px; }
-  .brand-name { font-size: 15px; }
-  .hdr-left, .brand-wrap { gap: 8px; }
-  .stat-pill { height: 32px; padding: 0 9px; font-size: 12px; }
-  .sub-pill { white-space: normal; max-width: 100%; border-radius: var(--r-md); padding: 6px 10px; line-height: 1.35; }
-  .st-lbl { font-size: 9.5px; }
-  .clips-grid, .workspace[data-view="library"] .clips-grid { grid-template-columns: 1fr; gap: 12px; }
-  .hero h1 { font-size: 28px; }
+  .about-grid { grid-template-columns: 1fr; }
+  .clips-list, .workspace[data-view="library"] .clips-list { grid-template-columns: 1fr; }
+  .hero h1 { font-size: 23px; }
   .action-bar .ctrl-divider { display: none; }
-  .lib-cta-row .btn { width: 100%; min-width: 0; }
 }
 </style>
 </head>
 <body>
+<div class="ambient-grid" aria-hidden="true"></div>
 <!-- Subtle Abstract Curved Lighting Background Layer (Lower-Left Reference Glow) -->
 <svg class="ambient-curves" viewBox="0 0 660 460" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs>
@@ -7561,24 +8681,105 @@ span.hist-url { color: var(--sub); }
       <div class="brand-txt">
         <div class="brand-row">
           <span class="brand-name">Reelvyn ARC</span>
-          <span class="ver-pill" id="verBadge">v1.0.0</span>
+          <span class="ver-pill" id="verBadge">v1.1.0</span>
         </div>
         <span class="brand-tag">AI Highlight Shorts Studio</span>
       </div>
     </a>
   </div>
 
+  <nav class="hdr-tabs" aria-label="Workspace Views">
+    <button type="button" class="hdr-tab active" data-nav="home" onclick="switchNav('home')">Studio</button>
+    <button type="button" class="hdr-tab" data-nav="moments" onclick="switchNav('moments')">Moments<span class="hdr-tab-badge" id="hdrMomentsBadge" hidden>0</span></button>
+    <button type="button" class="hdr-tab" data-nav="processing" onclick="switchNav('processing')">Processing<span class="hdr-tab-dot" id="hdrProcDot" hidden></span></button>
+    <button type="button" class="hdr-tab" data-nav="library" onclick="switchNav('library')">Library</button>
+    <button type="button" class="hdr-tab" data-nav="settings" onclick="switchNav('settings')">Settings</button>
+  </nav>
+
   <div class="hdr-right">
     <span class="stat-pill"><i class="dot"></i><span id="stateBadge">Ready</span></span>
-    <span class="stat-pill hdr-opt" title="Active AI engine"><i class="dot"></i><span id="aiEnginePill">Local AI</span></span>
-    <span class="stat-pill hdr-opt" title="Local AI fallback">
-      <svg class="pill-icon-gold" width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-      <span id="fallbackPill">Auto Fallback: On</span>
-    </span>
+
+    <div class="hdr-pop-wrap hdr-opt">
+      <button type="button" class="stat-pill stat-pill-btn" id="btnPopApi" onclick="toggleHdrPopover('popApiPanel','btnPopApi')" aria-expanded="false" aria-controls="popApiPanel" title="Configure Gemini API key &amp; model">
+        <i class="dot"></i>
+        <span id="aiEnginePill">Local AI</span>
+        <svg class="pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
+      <div class="hdr-popover" id="popApiPanel" hidden role="dialog" aria-label="Gemini API Quick Setup">
+        <div class="pop-head">
+          <span class="pop-title">Gemini API Key &amp; Model</span>
+          <span class="pop-badge">DPAPI Encrypted</span>
+        </div>
+        <label class="pop-field-lbl">Gemini Model
+          <select id="popGeminiModel" onchange="onPopModelChange()">
+            <option value="gemini-4-hydrogen" selected>gemini-4-hydrogen</option>
+            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+            <option value="gemini-4-argon">gemini-4-argon</option>
+          </select>
+        </label>
+        <div class="pop-field-lbl">Gemini API Key
+          <div class="pop-input-row">
+            <input type="password" id="popGeminiKeyIn" placeholder="Paste Gemini API key (AIza...)" autocomplete="off">
+            <button type="button" class="btn btn-ghost btn-sm" id="bPopShowKey" onclick="togglePopKeyVis()">Show</button>
+          </div>
+        </div>
+        <div class="pop-btn-row">
+          <button type="button" class="btn btn-primary btn-sm" style="height:32px;padding:0 12px;font-size:12px" onclick="saveQuickApiKey()">Save API Key</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="bPopTestAi" onclick="testQuickGemini()">Test</button>
+          <button type="button" class="btn btn-danger-ghost btn-sm" onclick="clearQuickGeminiKey()">Clear</button>
+        </div>
+        <div class="pop-status mono" id="popAiConnStatus">Key: Not configured (Local AI ready)</div>
+      </div>
+    </div>
+
+    <div class="hdr-pop-wrap hdr-opt">
+      <button type="button" class="stat-pill stat-pill-btn" id="btnPopFallback" onclick="toggleHdrPopover('popFallbackPanel','btnPopFallback')" aria-expanded="false" aria-controls="popFallbackPanel" title="Switch AI system &amp; auto-fallback">
+        <svg class="pill-icon-gold" width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        <span id="fallbackPill">Auto Fallback</span>
+        <svg class="pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
+      <div class="hdr-popover" id="popFallbackPanel" hidden role="dialog" aria-label="AI Engine &amp; Auto Fallback System">
+        <div class="pop-head">
+          <span class="pop-title">AI Engine &amp; Fallback System</span>
+          <span class="pop-badge" id="popFallbackStateBadge">Fallback On</span>
+        </div>
+        <div class="pop-mode-list">
+          <button type="button" class="pop-mode-opt" data-ai-opt="auto" onclick="selectQuickAiMode('auto')">
+            <div class="pop-mode-txt">
+              <span class="pop-mode-name">Auto Mode (Gemini + Local Fallback)</span>
+              <span class="pop-mode-desc">Uses Gemini API first; falls back to Local AI automatically on quota or error.</span>
+            </div>
+            <span class="pop-mode-check"></span>
+          </button>
+          <button type="button" class="pop-mode-opt" data-ai-opt="gemini" onclick="selectQuickAiMode('gemini')">
+            <div class="pop-mode-txt">
+              <span class="pop-mode-name">Gemini API (Cloud Vision + Text)</span>
+              <span class="pop-mode-desc">Contextual keyframe &amp; transcript ranking via your Gemini API key.</span>
+            </div>
+            <span class="pop-mode-check"></span>
+          </button>
+          <button type="button" class="pop-mode-opt" data-ai-opt="local" onclick="selectQuickAiMode('local')">
+            <div class="pop-mode-txt">
+              <span class="pop-mode-name">Local AI (CPU · Offline)</span>
+              <span class="pop-mode-desc">Offline faster-whisper + MiniLM-L6-v2 on CPU — no API key needed.</span>
+            </div>
+            <span class="pop-mode-check"></span>
+          </button>
+        </div>
+        <div class="pop-toggle-row">
+          <label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer">
+            <input type="checkbox" id="popAutoFallback" checked onchange="onPopFallbackToggle()">
+            <span>Auto-fallback to Local AI on error</span>
+          </label>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="closeHdrPopovers();switchNav('settings')">Full Settings →</button>
+        </div>
+      </div>
+    </div>
     <button class="btn btn-ghost btn-sm hdr-opt" type="button" onclick="openOutputsDir()">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
       Open Outputs
     </button>
+    <button class="hdr-update-btn" id="btnTopUpdate" type="button" hidden onclick="onTopUpdateClick()" title="Click to install update and restart">Restart to Update →</button>
     <button class="hdr-icon-btn" type="button" onclick="switchNav('settings')" title="Settings" aria-label="Settings">
       <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.74 0-1.25.4-1.51 1z"/></svg>
     </button>
@@ -7593,6 +8794,14 @@ span.hist-url { color: var(--sub); }
       <button type="button" class="nav-item active" data-nav="home" data-tooltip="Workspace" title="Workspace" onclick="switchNav('home')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"/></svg>
         <span>Workspace</span>
+      </button>
+      <button type="button" class="nav-item" data-nav="moments" data-tooltip="Moments &amp; PIP" title="Moments &amp; PIP" onclick="switchNav('moments')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg>
+        <span>Moments</span>
+      </button>
+      <button type="button" class="nav-item" data-nav="processing" data-tooltip="Processing &amp; Logs" title="Processing &amp; Logs" onclick="switchNav('processing')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h3l2-6 4 12 3-8 2 4h6"/></svg>
+        <span>Processing</span>
       </button>
       <button type="button" class="nav-item" data-nav="history" data-tooltip="History" title="History" onclick="switchNav('history')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
@@ -7623,8 +8832,8 @@ span.hist-url { color: var(--sub); }
       </button>
     </nav>
 
-    <div class="sidebar-foot" id="sidebarFoot" title="v1.0.0 · Local Engine Ready">
-      <span class="sb-ver-line"><span id="sbVerTxt">v1.0.0</span><i class="dot"></i></span>
+    <div class="sidebar-foot" id="sidebarFoot" title="v1.1.0 · Local Engine Ready">
+      <span class="sb-ver-line"><span id="sbVerTxt">v1.1.0</span><i class="dot"></i></span>
       <span class="sb-enc-line" id="sbEncoder">Local Engine Ready</span>
     </div>
   </aside>
@@ -7659,7 +8868,7 @@ span.hist-url { color: var(--sub); }
         </div>
 
         <!-- YouTube URL Input & Action Bar Card -->
-        <section class="panel home-only">
+        <section class="panel home-only url-hero-card">
           <div class="url-lbl-row">
             <div class="url-title-left">
               <span class="yt-badge-ico" aria-hidden="true">
@@ -7671,19 +8880,27 @@ span.hist-url { color: var(--sub); }
               <span id="meta" class="mut mono" style="font-size:12px"></span>
               <span class="sub-pill">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                Streams audio only and retrieves selected segments only.
+                Chat-first · Transcribes only around peaks · Never downloads full video
               </span>
             </div>
           </div>
 
           <div class="url-box">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-            <input type="text" id="src" placeholder="Paste YouTube video or VOD URL here...">
+            <input type="text" id="src" placeholder="Paste YouTube video or VOD URL here..." oninput="onSrcInput()">
             <button type="button" class="clear-btn" id="bClearSrc" onclick="clearSrc()" title="Clear URL" aria-label="Clear URL">×</button>
+          </div>
+
+          <div class="prompt-row">
+            <span class="prompt-tag">AI Prompt</span>
+            <input type="text" id="clipPrompt" placeholder="Optional prompt: funniest fail, biggest win, rage moment, clutch play...">
+            <button type="button" class="btn btn-ghost btn-sm" id="bRerank" onclick="rerankPrompt()" hidden>Re-rank Peaks</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="bDeepSearch" onclick="runDeepSearch()" hidden title="Lazily transcribes extra candidate 90s slices (~2-5 extra min)">Deep Search…</button>
           </div>
 
           <div class="url-hints">
             <span id="encInfo">Under 15 hours: processes as one single job. 15+ hours: automatically enables 5-hour sequential batches.</span>
+            <button type="button" class="btn btn-ghost btn-sm" style="margin-left:auto" onclick="switchNav('settings')">Style &amp; AI Settings →</button>
           </div>
 
           <div class="action-bar">
@@ -7736,6 +8953,33 @@ span.hist-url { color: var(--sub); }
           </div>
           <div id="genAlert" class="inline-alert" hidden></div>
         </section>
+
+        <!-- Compact Home Progress Strip (full 13-stage pipeline & console live in Processing tab) -->
+        <section class="compact-proc home-only" id="compactProcBar" aria-live="polite">
+          <div class="compact-proc-status">
+            <span class="compact-proc-dot" id="homeProcDot"></span>
+            <span id="homeProcState">Ready</span>
+          </div>
+          <div class="compact-proc-track"><div id="homeProcBar"></div></div>
+          <div class="compact-proc-meta">
+            <b id="homeProcPct">0%</b>
+            <span id="homeProcStage">Idle</span>
+            <span id="homeProcClips">0 / 0</span>
+            <span id="homeProcEta"></span>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="switchNav('moments')">Moments &amp; PIP →</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="switchNav('processing')">Processing &amp; Logs →</button>
+          </div>
+        </section>
+
+        <!-- Batch Gate & Facecam Notices -->
+        <div id="camWarnBanner" class="banner warnbox home-only" style="display:none"></div>
+        <div id="approveBanner" class="banner approve home-only" style="display:none">
+          <div>
+            <strong id="approveTitle" style="font-size:14.5px;color:var(--teal)">Batch Completed!</strong><br>
+            <span id="approveSub" style="font-size:13px;color:var(--ink)">Review your exported Shorts below. Ready for the next 5-hour batch?</span>
+          </div>
+          <button class="btn btn-ok btn-sm" id="bApprove" type="button" onclick="approveNext()">Approve &amp; Start Next Batch →</button>
+        </div>
 
         <!-- Three Settings Accordions (Collapsed by Default on Home, Open in Settings View, No Number Badges) -->
         <div id="settingsGroup">
@@ -7853,7 +9097,7 @@ span.hist-url { color: var(--sub); }
                     </label>
                   </div>
                   <div class="row">
-                    <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" id="lcontrast" checked onchange="onBrandingChanged()"> Contrast backing pill</label>
+                    <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" id="lcontrast" onchange="onBrandingChanged()"> Dark backing pill (off = 100% transparent)</label>
                     <input type="file" id="customLogoIn" accept=".png,.jpg,.jpeg,.webp" hidden onchange="uploadCustomLogo(this)">
                     <button class="btn btn-ghost btn-sm" type="button" onclick="$('customLogoIn').click()">Upload Custom Logo</button>
                     <button class="btn btn-ghost btn-sm" type="button" onclick="resetBranding()">Reset Branding Default</button>
@@ -7954,7 +9198,7 @@ span.hist-url { color: var(--sub); }
                 <span class="cust-lbl">YouTube Live Chat-Based Peak Detection (Livestream VODs)</span>
                 <div class="row" style="margin-top:0;align-items:center;gap:14px;flex-wrap:wrap">
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px">
-                    <input type="checkbox" id="chatEnabled" onchange="saveChatSettings()"> Enable Chat-Based Peak Detection
+                    <input type="checkbox" id="chatEnabled" checked onchange="saveChatSettings()"> Enable Chat-Based Peak Detection
                   </label>
                   <label class="ctrl" style="min-width:170px"><span>Chat Analysis Window (sec)</span>
                     <input type="number" id="chatWinSec" value="20" min="5" max="60" step="1" onchange="saveChatSettings()">
@@ -8014,6 +9258,30 @@ span.hist-url { color: var(--sub); }
                   <button class="btn btn-ghost btn-sm" type="button" onclick="saveGdriveSettings(true)">Save Drive Config</button>
                 </div>
               </div>
+              <div class="cust-box" style="margin-top:12px">
+                <span class="cust-lbl">Auto-Updates (GitHub Releases — Free)</span>
+                <div class="row" style="margin-top:0;justify-content:space-between;align-items:center;flex-wrap:wrap">
+                  <span id="updStatusTxt" class="mut mono" style="font-size:12px">Current version: v1.1.0</span>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                    <button class="btn btn-ghost btn-sm" id="bUpdCheck" type="button" onclick="checkForUpdatesNow()">Check for Updates</button>
+                    <button class="btn btn-primary btn-sm" id="bUpdAction" type="button" hidden onclick="onTopUpdateClick()">Restart to Update →</button>
+                  </div>
+                </div>
+                <div class="ctrl-grid" style="margin-top:8px">
+                  <label class="ctrl"><span>GitHub Repository (owner/repo)</span>
+                    <input type="text" id="updRepo" value="ShariarRafi748-ai/ReelvynARC" placeholder="ShariarRafi748-ai/ReelvynARC" onchange="saveUpdateSettings(false)">
+                  </label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;align-self:end;padding-bottom:6px">
+                    <input type="checkbox" id="updAutoCheck" checked onchange="saveUpdateSettings(false)"> Auto-Check on Startup
+                  </label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;align-self:end;padding-bottom:6px">
+                    <input type="checkbox" id="updAutoDl" checked onchange="saveUpdateSettings(false)"> Auto-Download in Background
+                  </label>
+                </div>
+                <div class="row" style="margin-top:8px;justify-content:flex-end">
+                  <button class="btn btn-ghost btn-sm" type="button" onclick="saveUpdateSettings(true)">Save Update Settings</button>
+                </div>
+              </div>
               <div class="row" style="margin-top:12px;justify-content:space-between">
                 <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px">
                   <input type="checkbox" id="autoMake" checked> Automatically export Shorts immediately after ranking
@@ -8030,8 +9298,8 @@ span.hist-url { color: var(--sub); }
         </div>
 
 
-        <!-- Ranked Moments & Live 1:1 PIP Preview (Left Column) -->
-        <section class="panel home-only" id="rev">
+        <!-- Ranked Moments & Live 1:1 PIP Preview (Dedicated Moments Tab) -->
+        <section class="panel subview-only" id="rev">
           <div class="sec-head">
             <div class="sec-title-wrap">
               <span class="sec-ico">
@@ -8059,16 +9327,23 @@ span.hist-url { color: var(--sub); }
               <div id="peaks" class="peaks-list"></div>
 
               <div class="rev-preview-col">
-                <div id="pv"><img id="img" alt="Source frame"><div id="box"></div><div id="extraCamBoxes"></div></div>
-                <div class="cam-coords-row">
-                  <label>x <input type="number" step="0.01" id="cx"></label>
-                  <label>y <input type="number" step="0.01" id="cy"></label>
-                  <label>w <input type="number" step="0.01" id="cw"></label>
-                  <label>h <input type="number" step="0.01" id="ch"></label>
-                  <label>Len <input type="number" id="ul" value="0" title="Override clip length (0 = adaptive)"></label>
+                <div class="pv-seg-tabs" role="tablist" aria-label="Clip preview mode">
+                  <button type="button" class="pv-seg-btn active" id="btnPvTabLayout" onclick="setPreviewTab('layout')">9:16 Preview</button>
+                  <button type="button" class="pv-seg-btn" id="btnPvTabFacecam" onclick="setPreviewTab('facecam')">Facecam Box</button>
                 </div>
-                <div class="pv2" style="grid-template-columns:1fr">
-                  <div class="pv-frame"><img id="pn" alt="Layout preview"><span>Layout Frame Preview</span></div>
+                <div class="pv-stage-916" id="pvLayoutPane">
+                  <img id="pn" alt="Layout preview">
+                  <div class="pv-stage-cap" id="pvStageMeta">9:16 Short Frame Preview</div>
+                </div>
+                <div class="pv-facecam-pane" id="pvFacecamPane" hidden>
+                  <div id="pv"><img id="img" alt="Source frame"><div id="box"></div><div id="extraCamBoxes"></div></div>
+                  <div class="cam-coords-row">
+                    <label>x <input type="number" step="0.01" id="cx"></label>
+                    <label>y <input type="number" step="0.01" id="cy"></label>
+                    <label>w <input type="number" step="0.01" id="cw"></label>
+                    <label>h <input type="number" step="0.01" id="ch"></label>
+                    <label>Len <input type="number" id="ul" value="0" title="Override clip length (0 = adaptive)"></label>
+                  </div>
                 </div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
                   <button class="btn btn-ghost btn-sm" id="bP" type="button" onclick="prev()">Update Frame Preview</button>
@@ -8081,11 +9356,13 @@ span.hist-url { color: var(--sub); }
           </div>
         </section>
       </div>
+    </div>
 
-      <!-- RIGHT COLUMN: Processing Dashboard + Console Output -->
-      <div class="col-right">
+    <!-- Dedicated Processing & Console Logs View -->
+    <section class="subview-only proc-stack" id="processingView">
+      <div class="proc-stack-inner">
         <!-- Processing Dashboard -->
-        <section class="panel home-only">
+        <section class="panel">
           <div class="batch-strip" id="batchStrip" style="display:none">
             <span class="sec-title" style="font-size:14px">Multi-Batch Progress (15h+ Mode)</span>
             <div id="batchPills" class="batch-pills"></div>
@@ -8137,12 +9414,12 @@ span.hist-url { color: var(--sub); }
           <div class="steps-row" id="pipeSteps">
             <div class="st-chip" data-s="1"><span class="st-node"><i class="st-num">01</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Validate</span></div>
             <div class="st-chip" data-s="2"><span class="st-node"><i class="st-num">02</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Prep</span></div>
-            <div class="st-chip" data-s="3"><span class="st-node"><i class="st-num">03</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Audio</span></div>
-            <div class="st-chip" data-s="4"><span class="st-node"><i class="st-num">04</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Transcribe</span></div>
-            <div class="st-chip" data-s="5"><span class="st-node"><i class="st-num">05</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Context AI</span></div>
-            <div class="st-chip" data-s="6"><span class="st-node"><i class="st-num">06</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Visuals</span></div>
-            <div class="st-chip" data-s="7"><span class="st-node"><i class="st-num">07</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Discover</span></div>
-            <div class="st-chip" data-s="8"><span class="st-node"><i class="st-num">08</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Rank</span></div>
+            <div class="st-chip" data-s="3"><span class="st-node"><i class="st-num">03</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Fetch Chat</span></div>
+            <div class="st-chip" data-s="4"><span class="st-node"><i class="st-num">04</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Analyse Chat</span></div>
+            <div class="st-chip" data-s="5"><span class="st-node"><i class="st-num">05</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Find Peaks</span></div>
+            <div class="st-chip" data-s="6"><span class="st-node"><i class="st-num">06</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Tx Peaks</span></div>
+            <div class="st-chip" data-s="7"><span class="st-node"><i class="st-num">07</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Meaning AI</span></div>
+            <div class="st-chip" data-s="8"><span class="st-node"><i class="st-num">08</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Visuals</span></div>
             <div class="st-chip" data-s="9"><span class="st-node"><i class="st-num">09</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Segments</span></div>
             <div class="st-chip" data-s="10"><span class="st-node"><i class="st-num">10</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Captions</span></div>
             <div class="st-chip" data-s="11"><span class="st-node"><i class="st-num">11</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span><span class="st-lbl">Render</span></div>
@@ -8199,7 +9476,7 @@ span.hist-url { color: var(--sub); }
         </section>
 
         <!-- Console Output -->
-        <section class="panel home-only console-panel">
+        <section class="panel console-panel">
           <details id="logWrap" open>
             <summary>
               <span class="log-sum-left"><span class="term">&gt;_</span> Console Output</span>
@@ -8208,18 +9485,8 @@ span.hist-url { color: var(--sub); }
             <div id="log">Ready.</div>
           </details>
         </section>
-
-        <!-- Batch Gate & Facecam Notices -->
-        <div id="camWarnBanner" class="banner warnbox home-only" style="display:none"></div>
-        <div id="approveBanner" class="banner approve home-only" style="display:none">
-          <div>
-            <strong id="approveTitle" style="font-size:14.5px;color:var(--teal)">Batch Completed!</strong><br>
-            <span id="approveSub" style="font-size:13px;color:var(--ink)">Review your exported Shorts below. Ready for the next 5-hour batch?</span>
-          </div>
-          <button class="btn btn-ok btn-sm" id="bApprove" type="button" onclick="approveNext()">Approve &amp; Start Next Batch →</button>
-        </div>
       </div>
-    </div>
+    </section>
 
     <!-- Exported Shorts — Full-Width Media Library (sibling BELOW both columns) -->
     <section class="panel" id="out">
@@ -8265,8 +9532,39 @@ span.hist-url { color: var(--sub); }
         <button class="btn btn-ghost btn-sm" type="button" onclick="clearHistoryFilter()">Show All Outputs</button>
       </div>
 
-      <div id="clips" class="clips-grid"></div>
-      <div id="clipsEmpty" class="mut" style="display:none;padding:14px 0">No active Shorts in temporary storage yet. Exported clips stay here for 30 minutes until you Save As to any folder you choose.</div>
+      <div class="out-stage-grid no-featured" id="outStageGrid">
+        <aside class="featured-player-card" id="featuredPlayerWrap" hidden>
+          <div class="featured-video-box">
+            <video id="featuredVideo" controls playsinline preload="metadata"></video>
+          </div>
+          <div class="featured-meta">
+            <div class="featured-head-row">
+              <div class="featured-title" id="featuredTitle">Select a Short to preview</div>
+              <span class="pk-score-badge" id="featuredScoreBadge" hidden>Score --</span>
+            </div>
+            <div class="featured-sub" id="featuredMeta">MP4 · 9:16 Vertical Short</div>
+            <div class="pillars-row" id="featuredPillars" hidden>
+              <div class="pillar-box"><div class="pillar-top"><span>Hook</span><b id="fpHook">--</b></div><div class="pillar-bar"><i id="fpHookBar" style="width:0%"></i></div></div>
+              <div class="pillar-box"><div class="pillar-top"><span>Flow</span><b id="fpFlow">--</b></div><div class="pillar-bar"><i id="fpFlowBar" style="width:0%"></i></div></div>
+              <div class="pillar-box"><div class="pillar-top"><span>Value</span><b id="fpValue">--</b></div><div class="pillar-bar"><i id="fpValueBar" style="width:0%"></i></div></div>
+              <div class="pillar-box"><div class="pillar-top"><span>Energy</span><b id="fpEnergy">--</b></div><div class="pillar-bar"><i id="fpEnergyBar" style="width:0%"></i></div></div>
+            </div>
+            <div class="featured-reason-box" id="featuredReasonBox" hidden>
+              <div class="featured-reason-cat" id="featuredReasonCat">Highlight</div>
+              <div id="featuredReasonTxt"></div>
+              <div class="featured-quote" id="featuredQuoteTxt"></div>
+            </div>
+            <div class="featured-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="featuredSaveBtn" onclick="saveFeaturedClip(this)">Save Short</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="featuredDriveBtn" onclick="toggleFeaturedDrive()">Select for Drive</button>
+            </div>
+          </div>
+        </aside>
+        <div style="min-width:0">
+          <div id="clips" class="clips-list"></div>
+          <div id="clipsEmpty" class="mut" style="display:none;padding:14px 0">No active Shorts in temporary storage yet. Exported clips stay here for 30 minutes until you Save As to any folder you choose.</div>
+        </div>
+      </div>
 
       <div class="lib-cta-row">
         <button type="button" class="btn btn-primary" id="bSaveAllZip" onclick="saveAllZip(this)">
@@ -8395,7 +9693,7 @@ span.hist-url { color: var(--sub); }
           </div>
           <div class="about-kv-list" id="aboutAppList">
             <div class="about-kv"><span class="about-k">Product</span><span class="about-v" id="abAppTitle">Reelvyn ARC – AI Highlight Shorts Studio</span></div>
-            <div class="about-kv"><span class="about-k">Version</span><span class="about-v mono" id="abAppVersion">v1.0.0</span></div>
+            <div class="about-kv"><span class="about-k">Version</span><span class="about-v mono" id="abAppVersion">v1.1.0</span></div>
             <div class="about-kv"><span class="about-k">Build Number</span><span class="about-v mono" id="abAppBuild">Not detected</span></div>
             <div class="about-kv"><span class="about-k">Workspace</span><span class="about-v" id="abAppWorkspace">Local Installation</span></div>
           </div>
@@ -8490,10 +9788,11 @@ span.hist-url { color: var(--sub); }
 </div>
 
 <script>
-let shownJob = '', lastClipsKey = '', lastDiskKey = '', lastFailKey = '', job = '', lastLogText = '', resumableTop = null;
+let shownJob = '', shownPeaksRev = -1, lastClipsKey = '', lastDiskKey = '', lastFailKey = '', job = '', lastLogText = '', resumableTop = null;
 let pollSeq = 0, appliedPollSeq = 0, activeJobId = '', submitInFlight = false;
 let detectedCams = [], primaryCamOrig = '';
-let customLogoUrl = '', diskOutputs = [];
+let customLogoUrl = '', diskOutputs = [], activeFeaturedName = '';
+let srcPrefetchTimer = null, lastPrefetchedUrl = '';
 const $ = id => document.getElementById(id);
 const fm = t => {
   const s = Math.max(0, Math.floor(t));
@@ -8545,12 +9844,14 @@ function switchNav(view, keepFilter) {
   }
   lastView = view;
   ws.dataset.view = view;
-  document.querySelectorAll('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.nav === view));
+  document.querySelectorAll('.nav-item, .hdr-tab').forEach(btn => btn.classList.toggle('active', btn.dataset.nav === view));
   const titles = {
-    home: 'Workspace', history: 'Video History', library: 'Exported Shorts Library', settings: 'Settings',
+    home: 'Workspace', moments: 'Ranked Moments & 1:1 PIP Preview', processing: 'Processing & Console Logs',
+    history: 'Video History', library: 'Exported Shorts Library', settings: 'Settings',
     outputs: 'Output Folder', help: 'Help & Workflow', about: 'About Reelvyn ARC',
   };
   $('viewBarTitle').textContent = titles[view] || 'Studio';
+  if (view === 'moments') requestAnimationFrame(drawBox);
   if (view === 'history') loadHistory();
   if (view === 'about') loadAboutInfo();
   if (view === 'library' || view === 'outputs') loadOutputsLibrary(true);
@@ -8580,7 +9881,7 @@ async function loadAboutInfo() {
     const appName = app.name || 'Reelvyn ARC';
     const appSub = app.subtitle || 'AI Highlight Shorts Studio';
     _abSetText('abAppTitle', `${appName} – ${appSub}`, 'Reelvyn ARC – AI Highlight Shorts Studio');
-    _abSetText('abAppVersion', app.version || 'v1.0.0', 'Not detected');
+    _abSetText('abAppVersion', app.version || 'v1.1.0', 'Not detected');
     _abSetText('abAppBuild', app.build, 'Not detected');
     _abSetText('abAppWorkspace', app.workspace || 'Local Installation', 'Local Installation');
 
@@ -8679,6 +9980,21 @@ function updateSelCount() {
 function setAllPeaks(v) {
   document.querySelectorAll('.pk').forEach(c => c.checked = v);
   updateSelCount();
+}
+
+function setPreviewTab(tab) {
+  const isFace = tab === 'facecam';
+  if ($('btnPvTabLayout')) $('btnPvTabLayout').classList.toggle('active', !isFace);
+  if ($('btnPvTabFacecam')) $('btnPvTabFacecam').classList.toggle('active', isFace);
+  if ($('pvLayoutPane')) $('pvLayoutPane').hidden = isFace;
+  if ($('pvFacecamPane')) $('pvFacecamPane').hidden = !isFace;
+  if (isFace) requestAnimationFrame(drawBox);
+}
+
+function selectPeakCard(cardEl, evt) {
+  if (evt && evt.target && evt.target.tagName === 'INPUT') return;
+  document.querySelectorAll('#peaks .pk-card').forEach(el => el.classList.remove('is-selected'));
+  if (cardEl) cardEl.classList.add('is-selected');
 }
 
 function parsePosInt(id, name, lo, hi) {
@@ -8786,7 +10102,7 @@ function applyBrandingToUI(b) {
   $('lw').value = b.logo_w || 270; $('lwVal').textContent = (b.logo_w || 270) + 'px';
   $('lop').value = b.logo_opacity || 0.95; $('lopVal').textContent = Math.round((b.logo_opacity || 0.95) * 100) + '%';
   $('lmx').value = b.logo_mx ?? 28; $('lmy').value = b.logo_my ?? 28;
-  $('lcontrast').checked = b.logo_contrast !== false;
+  $('lcontrast').checked = !!b.logo_contrast;
   if (b.custom_logo_file) customLogoUrl = '/api/logo/custom/' + encodeURIComponent(b.custom_logo_file);
   refreshWmPreview(b);
 }
@@ -8809,6 +10125,7 @@ async function loadSavedSettings() {
   await loadAiSettings();
   await loadChatSettings();
   await loadGdriveStatus();
+  await loadUpdateStatus();
 }
 
 async function loadChatSettings() {
@@ -8834,9 +10151,150 @@ async function saveChatSettings() {
   } catch (e) {}
 }
 
+function closeHdrPopovers() {
+  [['popApiPanel', 'btnPopApi'], ['popFallbackPanel', 'btnPopFallback']].forEach(([pid, bid]) => {
+    if ($(pid)) $(pid).hidden = true;
+    if ($(bid)) {
+      $(bid).classList.remove('is-open');
+      $(bid).setAttribute('aria-expanded', 'false');
+    }
+  });
+}
+
+function toggleHdrPopover(panelId, btnId) {
+  const panel = $(panelId), btn = $(btnId);
+  if (!panel || !btn) return;
+  const willOpen = !!panel.hidden;
+  closeHdrPopovers();
+  if (willOpen) {
+    syncQuickAiPopovers();
+    panel.hidden = false;
+    btn.classList.add('is-open');
+    btn.setAttribute('aria-expanded', 'true');
+  }
+}
+
+document.addEventListener('click', ev => {
+  if (!ev.target || !ev.target.closest || !ev.target.closest('.hdr-pop-wrap')) {
+    closeHdrPopovers();
+  }
+});
+
 function syncFallbackPill(on) {
+  const mode = $('aiMode') ? $('aiMode').value : 'local';
   const fp = $('fallbackPill');
-  if (fp) fp.textContent = on ? 'Auto Fallback' : 'Fallback: Off';
+  if (fp) {
+    if (mode === 'local') fp.textContent = 'Local AI (Offline)';
+    else if (mode === 'gemini' && !on) fp.textContent = 'Gemini Only';
+    else fp.textContent = on ? 'Auto Fallback' : 'Fallback: Off';
+  }
+  if ($('popAutoFallback')) $('popAutoFallback').checked = !!on;
+  if ($('popFallbackStateBadge')) {
+    $('popFallbackStateBadge').textContent = (mode === 'local') ? 'Offline Engine' : (on ? 'Fallback On' : 'Fallback Off');
+  }
+}
+
+function syncQuickAiPopovers(modelsList, connTxt) {
+  const mode = $('aiMode') ? ($('aiMode').value || 'local') : 'local';
+  const selMain = $('geminiModel'), selPop = $('popGeminiModel');
+  if (Array.isArray(modelsList) && modelsList.length && selPop) {
+    const cur = selMain ? selMain.value : selPop.value;
+    selPop.innerHTML = modelsList.map(m => `<option value="${m}">${m}</option>`).join('');
+    if (cur && modelsList.includes(cur)) selPop.value = cur;
+  } else if (selMain && selPop && selMain.options.length) {
+    if (selPop.innerHTML !== selMain.innerHTML) selPop.innerHTML = selMain.innerHTML;
+    selPop.value = selMain.value;
+  }
+  document.querySelectorAll('#popFallbackPanel .pop-mode-opt').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.aiOpt === mode);
+  });
+  const txt = connTxt || ($('aiConnStatus') ? $('aiConnStatus').textContent : '');
+  if (txt && $('popAiConnStatus')) $('popAiConnStatus').textContent = txt;
+  syncFallbackPill($('autoFallback') ? $('autoFallback').checked : true);
+}
+
+function togglePopKeyVis() {
+  const inp = $('popGeminiKeyIn');
+  if (!inp) return;
+  inp.type = (inp.type === 'password') ? 'text' : 'password';
+  if ($('bPopShowKey')) $('bPopShowKey').textContent = inp.type === 'password' ? 'Show' : 'Hide';
+}
+
+function onPopModelChange() {
+  if ($('popGeminiModel') && $('geminiModel')) $('geminiModel').value = $('popGeminiModel').value;
+  saveAiSettings(false);
+}
+
+async function saveQuickApiKey() {
+  const inp = $('popGeminiKeyIn');
+  const k = inp ? inp.value.trim() : '';
+  if (!k) {
+    if ($('popAiConnStatus')) $('popAiConnStatus').textContent = 'Paste a Gemini API key first.';
+    return;
+  }
+  if ($('aiMode') && $('aiMode').value === 'local') {
+    $('aiMode').value = 'auto';
+  }
+  const bodyObj = {
+    ai_mode: $('aiMode') ? $('aiMode').value : 'auto',
+    gemini_model: $('popGeminiModel') ? $('popGeminiModel').value : ($('geminiModel') ? $('geminiModel').value : 'gemini-4-hydrogen'),
+    auto_fallback: $('autoFallback') ? $('autoFallback').checked : true,
+    api_key: k,
+  };
+  const r = await J('/api/settings/ai', bodyObj);
+  const j = await r.json();
+  if (!r.ok) {
+    if ($('popAiConnStatus')) $('popAiConnStatus').textContent = j.error || 'Could not save API key.';
+    return;
+  }
+  if (inp) inp.value = '';
+  const kst = j.key || {};
+  const msg = kst.configured ? `Saved Key: ${kst.masked} (DPAPI encrypted)` : 'Key: Not configured (Local AI ready)';
+  if ($('aiConnStatus')) $('aiConnStatus').textContent = msg;
+  const lbl = j.ai.ai_mode === 'local' ? 'Local AI' : (j.ai.ai_mode === 'auto' ? `Auto Mode (${j.ai.gemini_model})` : `Gemini (${j.ai.gemini_model})`);
+  if ($('aiSummaryHint')) $('aiSummaryHint').textContent = `(${lbl})`;
+  syncQuickAiPopovers(null, msg);
+  poll();
+}
+
+async function testQuickGemini() {
+  if ($('bPopTestAi')) $('bPopTestAi').disabled = true;
+  if ($('popAiConnStatus')) $('popAiConnStatus').textContent = 'Testing Gemini Interactions API connection...';
+  try {
+    const keyTyped = $('popGeminiKeyIn') ? $('popGeminiKeyIn').value.trim() : '';
+    const mdl = $('popGeminiModel') ? $('popGeminiModel').value : ($('geminiModel') ? $('geminiModel').value : 'gemini-4-hydrogen');
+    const r = await J('/api/ai/test', { api_key: keyTyped, gemini_model: mdl });
+    const j = await r.json();
+    const msg = (j.ok ? 'OK · ' : 'Error · ') + (j.message || 'Unknown response') + (j.quota_status ? ` [Quota: ${j.quota_status}]` : '');
+    if ($('aiConnStatus')) $('aiConnStatus').textContent = msg;
+    syncQuickAiPopovers(j.models, msg);
+  } catch (e) {
+    if ($('popAiConnStatus')) $('popAiConnStatus').textContent = 'Connection check failed.';
+  }
+  if ($('bPopTestAi')) $('bPopTestAi').disabled = false;
+}
+
+async function clearQuickGeminiKey() {
+  await clearGeminiKey();
+  if ($('popGeminiKeyIn')) $('popGeminiKeyIn').value = '';
+  syncQuickAiPopovers(null, 'Key: Cleared (Local AI ready)');
+  poll();
+}
+
+async function selectQuickAiMode(mode) {
+  if ($('aiMode')) $('aiMode').value = mode;
+  await saveAiSettings(false);
+  syncQuickAiPopovers();
+  poll();
+}
+
+async function onPopFallbackToggle() {
+  if ($('autoFallback') && $('popAutoFallback')) {
+    $('autoFallback').checked = $('popAutoFallback').checked;
+  }
+  await saveAiSettings(false);
+  syncQuickAiPopovers();
+  poll();
 }
 
 async function loadAiSettings() {
@@ -8845,16 +10303,17 @@ async function loadAiSettings() {
     const ai = r.ai || {};
     $('aiMode').value = ai.ai_mode || 'local';
     $('autoFallback').checked = ai.auto_fallback !== false;
-    syncFallbackPill($('autoFallback').checked);
     const sel = $('geminiModel');
     if (Array.isArray(r.models) && r.models.length) {
       sel.innerHTML = r.models.map(m => `<option value="${m}">${m}</option>`).join('');
     }
     if (ai.gemini_model) sel.value = ai.gemini_model;
     const k = r.key || {};
-    $('aiConnStatus').textContent = k.configured ? `Saved Key: ${k.masked} (DPAPI encrypted)` : 'Key: Not configured (Local AI ready)';
+    const statusTxt = k.configured ? `Saved Key: ${k.masked} (DPAPI encrypted)` : 'Key: Not configured (Local AI ready)';
+    $('aiConnStatus').textContent = statusTxt;
     const lbl = $('aiMode').value === 'local' ? 'Local AI' : ($('aiMode').value === 'auto' ? `Auto Mode (${sel.value})` : `Gemini (${sel.value})`);
     $('aiSummaryHint').textContent = `(${lbl})`;
+    syncQuickAiPopovers(r.models, statusTxt);
   } catch (e) {}
 }
 
@@ -8881,9 +10340,11 @@ async function saveAiSettings(withKey) {
   if (!r.ok) { $('aiConnStatus').textContent = j.error || 'Could not save AI settings.'; return; }
   if (withKey) $('geminiKeyIn').value = '';
   const kst = j.key || {};
-  $('aiConnStatus').textContent = kst.configured ? `Saved Key: ${kst.masked} (DPAPI encrypted)` : 'Key: Not configured (Local AI ready)';
+  const msg = kst.configured ? `Saved Key: ${kst.masked} (DPAPI encrypted)` : 'Key: Not configured (Local AI ready)';
+  $('aiConnStatus').textContent = msg;
   const lbl = j.ai.ai_mode === 'local' ? 'Local AI' : (j.ai.ai_mode === 'auto' ? `Auto Mode (${j.ai.gemini_model})` : `Gemini (${j.ai.gemini_model})`);
   $('aiSummaryHint').textContent = `(${lbl})`;
+  syncQuickAiPopovers(null, msg);
 }
 
 async function testGemini() {
@@ -8892,12 +10353,14 @@ async function testGemini() {
   try {
     const r = await J('/api/ai/test', { api_key: $('geminiKeyIn').value.trim(), gemini_model: $('geminiModel').value });
     const j = await r.json();
-    $('aiConnStatus').textContent = (j.ok ? 'OK · ' : 'Error · ') + (j.message || 'Unknown response') + (j.quota_status ? ` [Quota: ${j.quota_status}]` : '');
+    const msg = (j.ok ? 'OK · ' : 'Error · ') + (j.message || 'Unknown response') + (j.quota_status ? ` [Quota: ${j.quota_status}]` : '');
+    $('aiConnStatus').textContent = msg;
     if (Array.isArray(j.models) && j.models.length) {
       const cur = $('geminiModel').value;
       $('geminiModel').innerHTML = j.models.map(m => `<option value="${m}">${m}</option>`).join('');
       if (j.models.includes(cur)) $('geminiModel').value = cur;
     }
+    syncQuickAiPopovers(j.models, msg);
   } catch (e) {
     $('aiConnStatus').textContent = 'Connection check failed.';
   }
@@ -8908,6 +10371,7 @@ async function clearGeminiKey() {
   await J('/api/ai/clear_key', {});
   $('geminiKeyIn').value = '';
   $('aiConnStatus').textContent = 'Key: Cleared (not stored)';
+  syncQuickAiPopovers(null, 'Key: Cleared (Local AI ready)');
 }
 
 function payload() {
@@ -8937,11 +10401,52 @@ function payload() {
 function chatReqOpts() {
   const wRaw = parseInt(($('chatWinSec') && $('chatWinSec').value) || '20', 10) || 20;
   return {
-    chat_enabled: $('chatEnabled') ? $('chatEnabled').checked : false,
+    chat_enabled: $('chatEnabled') ? $('chatEnabled').checked : true,
     chat_window_sec: Math.max(5, Math.min(60, wRaw)),
     chat_sensitivity: $('chatSens') ? $('chatSens').value : 'medium',
     multi_cam_auto: $('multiCamAuto') ? $('multiCamAuto').checked : true
   };
+}
+
+function onSrcInput() {
+  const val = $('src') ? $('src').value.trim() : '';
+  if (srcPrefetchTimer) clearTimeout(srcPrefetchTimer);
+  if (!val || val === lastPrefetchedUrl) return;
+  if (!/(?:youtube\.com\/(?:watch\?[^\s]*v=|shorts\/|live\/|embed\/)|youtu\.be\/)[A-Za-z0-9_-]{11}/i.test(val)) return;
+  srcPrefetchTimer = setTimeout(async () => {
+    lastPrefetchedUrl = val;
+    try { await J('/api/prefetch_chat', { source: val }); } catch (e) {}
+  }, 600);
+}
+
+async function rerankPrompt() {
+  const pr = $('clipPrompt') ? $('clipPrompt').value.trim() : '';
+  if ($('bRerank')) $('bRerank').disabled = true;
+  try {
+    const r = await J('/api/rerank', { prompt: pr });
+    const j = await r.json();
+    if (!r.ok) showGenAlert(j.error || 'Could not re-rank peaks.');
+    else { shownPeaksRev = -1; poll(); }
+  } catch (e) {
+    showGenAlert('Could not re-rank peaks.');
+  } finally {
+    if ($('bRerank')) $('bRerank').disabled = false;
+  }
+}
+
+async function runDeepSearch() {
+  const msg = 'Deep Search will lazily transcribe additional 90-second candidate regions to match your prompt. Depending on stream length, this can take ~2–5 extra minutes on CPU. Continue?';
+  if (!window.confirm(msg)) return;
+  const pr = $('clipPrompt') ? $('clipPrompt').value.trim() : '';
+  if ($('bDeepSearch')) $('bDeepSearch').disabled = true;
+  try {
+    const r = await J('/api/deep_search', { prompt: pr, extra_count: 6 });
+    const j = await r.json();
+    if (!r.ok) showGenAlert(j.error || 'Could not start Deep Search.');
+    else { poll(); }
+  } catch (e) {
+    showGenAlert('Could not start Deep Search.');
+  }
 }
 
 async function analyze(resumeFlag) {
@@ -8967,12 +10472,13 @@ async function analyze(resumeFlag) {
   }
   submitInFlight = true;
   appliedPollSeq = pollSeq;
-  shownJob = ''; lastFailKey = '';
+  shownJob = ''; shownPeaksRev = -1; lastFailKey = '';
   if (!resumeFlag) {
     lastClipsKey = ''; lastDiskKey = ''; diskOutputs = [];
     activeJobId = ''; job = ''; detectedCams = []; primaryCamOrig = '';
     if ($('meta')) $('meta').textContent = '';
     if ($('peaks')) $('peaks').innerHTML = '';
+    updateSelCount();
     if ($('extraCamBoxes')) $('extraCamBoxes').innerHTML = '';
     if ($('chatPeaksSummary')) { $('chatPeaksSummary').hidden = true; $('chatPeaksSummary').innerHTML = ''; }
     if ($('chatStatusBanner')) { $('chatStatusBanner').style.display = 'none'; $('chatStatusBanner').textContent = ''; }
@@ -8994,6 +10500,7 @@ async function analyze(resumeFlag) {
       source: $('src').value, top: maxClips, len: clipLen, batch_idx: batchNum,
       min_score: minScore, model: $('wm').value, auto_make: $('autoMake').checked,
       resume: !!resumeFlag, use_cam: $('useCam').checked, captions: cs !== 'off',
+      prompt: $('clipPrompt') ? $('clipPrompt').value.trim() : '',
       credit: $('credit').value, logo_pos: bcfg.branding_mode === 'none' ? 'off' : bcfg.logo_pos,
       logo_w: bcfg.logo_w, branding: bcfg, opts: commonOpts()
     }, chatReqOpts()));
@@ -9306,6 +10813,118 @@ function openSyncDir(filePath) {
 
 function pollGdrive() { loadGdriveStatus(); }
 
+let _updState = null;
+let _updPollTimer = null;
+
+function renderUpdateUI(u) {
+  if (!u) return;
+  _updState = u;
+  const topBtn = $('btnTopUpdate');
+  const actBtn = $('bUpdAction');
+  const txt = $('updStatusTxt');
+  if ($('updRepo') && document.activeElement !== $('updRepo')) $('updRepo').value = u.github_repo || '';
+  if ($('updAutoCheck')) $('updAutoCheck').checked = u.auto_check !== false;
+  if ($('updAutoDl')) $('updAutoDl').checked = u.auto_download !== false;
+  if (txt) {
+    txt.textContent = u.message || (`Current version: v${u.current_version || '1.1.0'}`);
+  }
+
+  const st = u.status || 'idle';
+  if (topBtn) {
+    topBtn.classList.remove('downloading');
+    if (st === 'ready') {
+      topBtn.hidden = false;
+      topBtn.textContent = `Restart to Update →`;
+      topBtn.title = `Update v${u.latest_version || ''} downloaded — click to install and restart`;
+    } else if (st === 'downloading') {
+      topBtn.hidden = false;
+      topBtn.classList.add('downloading');
+      topBtn.textContent = `Updating… ${Math.round(u.progress_pct || 0)}%`;
+      topBtn.title = u.message || 'Downloading update...';
+    } else if (st === 'available') {
+      topBtn.hidden = false;
+      topBtn.textContent = `Update v${u.latest_version || ''} ↓`;
+      topBtn.title = `Click to download Reelvyn ARC v${u.latest_version || ''}`;
+    } else {
+      topBtn.hidden = true;
+    }
+  }
+  if (actBtn) {
+    if (st === 'ready') {
+      actBtn.hidden = false;
+      actBtn.textContent = 'Restart to Update →';
+    } else if (st === 'available') {
+      actBtn.hidden = false;
+      actBtn.textContent = `Download v${u.latest_version || ''}`;
+    } else {
+      actBtn.hidden = true;
+    }
+  }
+
+  if (st === 'checking' || st === 'downloading') {
+    if (!_updPollTimer) _updPollTimer = setTimeout(() => { _updPollTimer = null; loadUpdateStatus(); }, 1000);
+  } else if (_updPollTimer) {
+    clearTimeout(_updPollTimer);
+    _updPollTimer = null;
+  }
+}
+
+async function loadUpdateStatus() {
+  try {
+    const r = await fetch('/api/update/status');
+    if (r.ok) renderUpdateUI(await r.json());
+  } catch (e) {}
+}
+
+async function saveUpdateSettings(checkAfter) {
+  const payload = {
+    github_repo: $('updRepo') ? $('updRepo').value.trim() : '',
+    auto_check: $('updAutoCheck') ? $('updAutoCheck').checked : true,
+    auto_download: $('updAutoDl') ? $('updAutoDl').checked : true
+  };
+  const r = await J('/api/update/settings', payload);
+  const j = await r.json();
+  if (!r.ok) {
+    if ($('updStatusTxt')) $('updStatusTxt').textContent = j.error || 'Invalid update settings';
+    return;
+  }
+  renderUpdateUI(j.update);
+  if (checkAfter && payload.github_repo) await checkForUpdatesNow();
+}
+
+async function checkForUpdatesNow() {
+  if ($('bUpdCheck')) $('bUpdCheck').disabled = true;
+  try {
+    const r = await J('/api/update/check', {});
+    const j = await r.json();
+    if (r.ok && j.update) renderUpdateUI(j.update);
+  } finally {
+    if ($('bUpdCheck')) $('bUpdCheck').disabled = false;
+  }
+}
+
+async function onTopUpdateClick() {
+  const st = (_updState && _updState.status) || '';
+  if (st === 'downloading') return;
+  if (st === 'available') {
+    const r = await J('/api/update/download', {});
+    const j = await r.json();
+    if (r.ok && j.update) renderUpdateUI(j.update);
+    return;
+  }
+  if (st === 'ready') {
+    if ($('btnTopUpdate')) $('btnTopUpdate').textContent = 'Restarting…';
+    const r = await J('/api/update/apply', {});
+    const j = await r.json();
+    if (!r.ok) {
+      showGenAlert(j.error || 'Could not launch update installer.');
+      await loadUpdateStatus();
+    } else if (j.message && $('updStatusTxt')) {
+      $('updStatusTxt').textContent = j.message;
+    }
+  }
+}
+
 async function saveGdriveSettings(showMsg) {
   try {
     const bodyObj = {
@@ -9400,6 +11019,107 @@ async function cancelGdriveUpload() {
   await loadGdriveStatus();
 }
 
+function _scoreTierClass(sc) {
+  const n = Number(sc || 0);
+  if (n >= 85) return '';
+  if (n >= 65) return ' mid';
+  return ' lo';
+}
+
+function _prettyClipTitle(item) {
+  if (!item) return 'Exported Short';
+  if (item.hook_title && String(item.hook_title).trim()) return String(item.hook_title).trim();
+  let n = String(item.name || '').replace(/\.[^.]+$/, '').replace(/^ReelvynARC_/, '');
+  n = n.replace(/_clip(\d+)_(\d+h\d+m\d+s)$/i, (_, num, ts) => ` · Clip ${num} (${ts})`);
+  n = n.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return n || 'Exported Short';
+}
+
+function selectFeaturedClip(rawName, keepPlayback) {
+  const item = (diskOutputs || []).find(it => it && it.name === rawName);
+  const wrap = $('featuredPlayerWrap'), grid = $('outStageGrid'), vid = $('featuredVideo');
+  if (!item || !wrap || !vid) {
+    if (wrap) wrap.hidden = true;
+    if (grid) grid.classList.add('no-featured');
+    return;
+  }
+  activeFeaturedName = item.name;
+  wrap.hidden = false;
+  if (grid) grid.classList.remove('no-featured');
+  if (vid.dataset.curName !== item.name) {
+    vid.dataset.curName = item.name;
+    vid.src = item.url;
+    if (!keepPlayback) { try { vid.play().catch(() => {}); } catch (e) {} }
+  }
+  if ($('featuredTitle')) $('featuredTitle').textContent = _prettyClipTitle(item);
+  const sb = $('featuredScoreBadge');
+  if (sb) {
+    if (item.score != null && Number.isFinite(Number(item.score))) {
+      const scNum = Number(item.score);
+      sb.hidden = false;
+      sb.className = 'pk-score-badge' + _scoreTierClass(scNum);
+      sb.textContent = 'Score ' + scNum.toFixed(1).replace(/\.0$/, '');
+    } else {
+      sb.hidden = true;
+    }
+  }
+  const sz = item.size != null ? MB(item.size) : 'MP4';
+  const durTxt = (item.dur != null && Number(item.dur) > 0) ? (Math.round(Number(item.dur)) + 's · ') : '';
+  const st = item.downloaded ? 'Saved Permanently' : 'Temporary (30m auto-cleanup)';
+  if ($('featuredMeta')) $('featuredMeta').textContent = `${durTxt}${sz} · ${st}`;
+
+  const fpWrap = $('featuredPillars');
+  const hasP = (Number(item.hook_score || 0) + Number(item.flow_score || 0) + Number(item.value_score || 0) + Number(item.energy_score || 0)) > 0;
+  if (fpWrap) {
+    fpWrap.hidden = !hasP;
+    if (hasP) {
+      const map = [
+        ['fpHook', 'fpHookBar', item.hook_score],
+        ['fpFlow', 'fpFlowBar', item.flow_score],
+        ['fpValue', 'fpValueBar', item.value_score],
+        ['fpEnergy', 'fpEnergyBar', item.energy_score],
+      ];
+      map.forEach(([vId, bId, val]) => {
+        const pctVal = Math.max(0, Math.min(99, Math.round(Number(val || 0))));
+        if ($(vId)) $(vId).textContent = String(pctVal);
+        if ($(bId)) $(bId).style.width = pctVal + '%';
+      });
+    }
+  }
+
+  const rBox = $('featuredReasonBox');
+  if (rBox) {
+    const hasReason = !!(item.reason || item.snippet);
+    rBox.hidden = !hasReason;
+    if (hasReason) {
+      if ($('featuredReasonCat')) $('featuredReasonCat').textContent = item.category || 'Highlight Breakdown';
+      if ($('featuredReasonTxt')) $('featuredReasonTxt').textContent = item.reason || '';
+      if ($('featuredQuoteTxt')) {
+        $('featuredQuoteTxt').textContent = item.snippet ? ('"' + item.snippet + '"') : '';
+        $('featuredQuoteTxt').hidden = !item.snippet;
+      }
+    }
+  }
+
+  if ($('featuredDriveBtn')) $('featuredDriveBtn').textContent = selectedDriveFiles.has(item.name) ? 'Selected for Drive ✓' : 'Select for Drive';
+  document.querySelectorAll('#clips .clip-card').forEach(c => {
+    c.classList.toggle('is-playing', c.dataset.clipName === item.name);
+  });
+}
+
+function saveFeaturedClip(btn) {
+  if (activeFeaturedName) saveOutputFile(activeFeaturedName, btn);
+}
+
+function toggleFeaturedDrive() {
+  if (!activeFeaturedName) return;
+  const next = !selectedDriveFiles.has(activeFeaturedName);
+  toggleDriveFile(activeFeaturedName, next);
+  const chk = document.querySelector(`#clips .gd-chk[data-fname="${CSS.escape(activeFeaturedName)}"]`);
+  if (chk) chk.checked = next;
+  if ($('featuredDriveBtn')) $('featuredDriveBtn').textContent = next ? 'Selected for Drive ✓' : 'Select for Drive';
+}
+
 function renderClipCards(items) {
   $('out').hidden = false;
   const nowSec = Date.now() / 1000;
@@ -9425,6 +11145,10 @@ function renderClipCards(items) {
   $('libTotalLbl').textContent = `Library: ${sourceList.length} active file${sourceList.length === 1 ? '' : 's'}`;
   if (clipMetaObserver) { clipMetaObserver.disconnect(); clipMetaObserver = null; }
   if (!hasClips) {
+    activeFeaturedName = '';
+    if ($('featuredVideo')) { try { $('featuredVideo').pause(); } catch (e) {} $('featuredVideo').removeAttribute('src'); $('featuredVideo').dataset.curName = ''; }
+    if ($('featuredPlayerWrap')) $('featuredPlayerWrap').hidden = true;
+    if ($('outStageGrid')) $('outStageGrid').classList.add('no-featured');
     $('clips').innerHTML = '';
     $('clipsEmpty').style.display = 'block';
     if ($('libViewAllBtn')) $('libViewAllBtn').style.display = 'none';
@@ -9437,34 +11161,70 @@ function renderClipCards(items) {
     $('libViewAllBtn').style.display = (isHome && sourceList.length > 6) ? 'inline-flex' : 'none';
     $('libViewAllBtn').textContent = `View All (${sourceList.length}) →`;
   }
+  if (!activeFeaturedName || !sourceList.some(it => it.name === activeFeaturedName)) {
+    activeFeaturedName = visible[0].name;
+  }
   $('clips').innerHTML = visible.map((it, idx) => {
     const cid = 'cmeta_' + idx;
     const rawName = String(it.name || '');
     const safeName = escHtml(rawName);
     const encName = encodeURIComponent(rawName);
+    const prettyTitle = escHtml(_prettyClipTitle(it));
     const sz = it.size != null ? MB(it.size) : 'MP4';
     const pre = idx < 4 ? 'metadata' : 'none';
     const remSec = it.downloaded ? 0 : Math.max(0, Math.round((Number(it.expires_at || 0) - nowSec)));
     const statusBadge = it.downloaded
-      ? `<span class="clip-badge saved" title="${escHtml(it.saved_path || 'Saved by user')}"><i class="b-dot"></i>Saved Permanently</span>`
-      : `<span class="clip-badge temp" data-exp-at="${Number(it.expires_at || 0)}" title="Auto-deletes after 30 minutes unless saved"><i class="b-dot"></i>Temporary · ${fmtRemaining(remSec)}</span>`;
+      ? `<span class="clip-badge saved" title="${escHtml(it.saved_path || 'Saved by user')}"><i class="b-dot"></i>Saved</span>`
+      : `<span class="clip-badge temp" data-exp-at="${Number(it.expires_at || 0)}" title="Auto-deletes after 30 minutes unless saved"><i class="b-dot"></i>${fmtRemaining(remSec)}</span>`;
     const chkAttr = selectedDriveFiles.has(rawName) ? ' checked' : '';
-    const gdLink = it.gdrive_url ? `<a class="gd-link" href="${escHtml(it.gdrive_url)}" target="_blank" rel="noopener">Drive</a>` : '';
-    return `<div class="clip-card">` +
-      `<div class="clip-gd-row"><label><input type="checkbox" class="gd-chk" data-fname="${safeName}"${chkAttr} onchange="toggleDriveFile(this.dataset.fname, this.checked)"> Select for Drive</label>${gdLink}</div>` +
-      `<div class="clip-thumb"><video src="${it.url}" controls preload="${pre}" onloadedmetadata="onClipMeta(this,'${cid}')"></video></div>` +
-      `<div class="clip-foot-row">` +
-        `<div class="clip-txt">` +
-          `<div class="clip-name" title="${safeName}">${safeName}</div>` +
-          `<div class="clip-meta"><span id="${cid}">MP4 · --</span> · ${sz}</div>` +
-          statusBadge +
+    const gdLink = it.gdrive_url ? `<a class="gd-link" href="${escHtml(it.gdrive_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">Drive</a>` : '';
+    const playingCls = (rawName === activeFeaturedName) ? ' is-playing' : '';
+
+    const hasScore = (it.score != null && Number.isFinite(Number(it.score)));
+    const scVal = hasScore ? Number(it.score) : 0;
+    const scorePill = hasScore
+      ? `<span class="pk-score-badge${_scoreTierClass(scVal)}">Score ${scVal.toFixed(1).replace(/\.0$/, '')}</span>`
+      : `<span class="pk-score-badge lo">Short #${idx + 1}</span>`;
+    const durPill = (it.dur != null && Number(it.dur) > 0)
+      ? `<span class="pk-dur-pill">${Math.round(Number(it.dur))}s</span>`
+      : '';
+    const catHtml = it.category ? `<span class="clip-cat-lbl">${escHtml(it.category)}</span>` : '';
+    const rsnHtml = it.reason
+      ? `<div class="clip-reason-txt">${catHtml}${it.category ? ' · ' : ''}${escHtml(it.reason)}</div>`
+      : (catHtml ? `<div class="clip-reason-txt">${catHtml}</div>` : '');
+    const qHtml = it.snippet ? `<div class="clip-quote-txt">"${escHtml(it.snippet)}"</div>` : '';
+
+    return `<div class="clip-card${playingCls}" data-clip-name="${safeName}" onclick="selectFeaturedClip(decodeURIComponent('${encName}'), false)">` +
+      `<div class="clip-thumb-mini">` +
+        `<video src="${it.url}" muted playsinline preload="${pre}" onloadedmetadata="onClipMeta(this,'${cid}')"></video>` +
+        `<span class="clip-thumb-play" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>` +
+      `</div>` +
+      `<div class="clip-body">` +
+        `<div>` +
+          `<div class="clip-head-row">` +
+            `<div class="clip-rank-title"><span class="clip-rank-pill">#${idx + 1}</span><div class="clip-hook-title" title="${safeName}">${prettyTitle}</div></div>` +
+            `<div class="pk-badges">${durPill}${scorePill}</div>` +
+          `</div>` +
+          rsnHtml +
+          qHtml +
         `</div>` +
-        `<button type="button" class="clip-dl-btn" data-clip-name="${safeName}" onclick="saveOutputFile(decodeURIComponent('${encName}'), this)" title="Save As (choose destination folder)" aria-label="Save ${safeName} As">` +
-          `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>` +
-        `</button>` +
+        `<div class="clip-foot-row">` +
+          `<div class="clip-foot-left">` +
+            `<span class="clip-meta"><span id="${cid}">MP4 · --</span> · ${sz}</span>` +
+            statusBadge +
+          `</div>` +
+          `<div class="clip-foot-actions">` +
+            `<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--sub);cursor:pointer" onclick="event.stopPropagation()"><input type="checkbox" class="gd-chk" data-fname="${safeName}"${chkAttr} onchange="toggleDriveFile(this.dataset.fname, this.checked)"> Drive</label>` +
+            gdLink +
+            `<button type="button" class="clip-dl-btn" data-clip-name="${safeName}" onclick="event.stopPropagation();saveOutputFile(decodeURIComponent('${encName}'), this)" title="Save As (choose destination folder)" aria-label="Save ${safeName} As">` +
+              `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>` +
+            `</button>` +
+          `</div>` +
+        `</div>` +
       `</div>` +
       `</div>`;
   }).join('');
+  selectFeaturedClip(activeFeaturedName, true);
   if ('IntersectionObserver' in window) {
     clipMetaObserver = new IntersectionObserver(entries => {
       entries.forEach(en => {
@@ -9687,6 +11447,7 @@ async function confirmHistDelete() {
 
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') {
+    closeHdrPopovers();
     if ($('tutModal') && !$('tutModal').hidden) closeTutorial(true);
     else if ($('histConfirmModal') && !$('histConfirmModal').hidden) closeHistModal();
     else if ($('appShell') && $('appShell').classList.contains('nav-open')) closeNavDrawer();
@@ -9729,7 +11490,9 @@ async function poll() {
   if (!run) $('bC').textContent = 'Cancel';
   if ($('bApprove')) $('bApprove').disabled = run;
 
-  $('aiEnginePill').textContent = s.active_ai_engine || 'Local AI';
+  const fullAi = s.active_ai_engine || 'Local AI';
+  $('aiEnginePill').textContent = fullAi;
+  $('aiEnginePill').title = fullAi;
 
   const statusText = run
     ? ((bm ? `Batch ${s.batch_num}/${s.total_batches} · ` : '') + s.stage_name)
@@ -9761,6 +11524,36 @@ async function poll() {
 
   $('bar').className = (run && (!s.progress || !s.progress[1]) && pct < 2) ? 'ind' : '';
   $('bar').firstChild.style.width = pct + '%';
+
+  const cpBar = $('compactProcBar');
+  if (cpBar) {
+    cpBar.classList.remove('busy', 'err', 'ind');
+    if (s.state === 'error') cpBar.classList.add('err');
+    else if (run || s.state === 'awaiting_approval') cpBar.classList.add('busy');
+    if (run && (!s.progress || !s.progress[1]) && pct < 2) cpBar.classList.add('ind');
+    if ($('homeProcState')) $('homeProcState').textContent = statusText;
+    if ($('homeProcBar')) $('homeProcBar').style.width = pct + '%';
+    if ($('homeProcPct')) $('homeProcPct').textContent = pct.toFixed(0) + '%';
+    if ($('homeProcStage')) {
+      const liveChatSub = (run && s.stage_num === 3 && s.chat_message) ? s.chat_message : '';
+      $('homeProcStage').textContent = liveChatSub || (s.stage_num ? `${s.stage_num}/13 ${s.stage_name}` : (s.state === 'done' ? 'Completed' : s.state === 'ready' ? 'Moments ready — open Moments tab to render' : s.state === 'cancelled' ? 'Cancelled' : 'Idle'));
+    }
+    if ($('homeProcClips')) $('homeProcClips').textContent = `${s.clips_done || 0} / ${s.clips_target || 0} clips`;
+    if ($('homeProcEta')) $('homeProcEta').textContent = (run && s.eta_sec != null) ? ('ETA ~' + fm(s.eta_sec)) : '';
+  }
+  const hasPeaksNow = Array.isArray(s.peaks) && s.peaks.length > 0;
+  if ($('bRerank')) $('bRerank').hidden = !(!run && hasPeaksNow);
+  if ($('bDeepSearch')) {
+    $('bDeepSearch').hidden = !(!run && hasPeaksNow);
+    $('bDeepSearch').disabled = run;
+  }
+  if ($('hdrProcDot')) $('hdrProcDot').hidden = !run;
+  const mb = $('hdrMomentsBadge');
+  if (mb) {
+    const pkLen = Array.isArray(s.peaks) ? s.peaks.length : 0;
+    mb.hidden = pkLen === 0;
+    mb.textContent = String(pkLen);
+  }
 
   if (run && s.cur_clip) {
     $('clipSub').style.display = 'flex';
@@ -9810,7 +11603,7 @@ async function poll() {
   const pr = s.progress || [0, 0, ''];
   const errLine = (s.state === 'error' && Array.isArray(s.log)) ? ([...s.log].reverse().find(l => /^ERROR:/i.test(l)) || '') : '';
   $('ph').textContent = run
-    ? (`Stage ${s.stage_num}/13 (${s.stage_name})` + (pr[1] > 0 ? ` — ${pr[0]}/${pr[1]} ${pr[2]}` : ''))
+    ? ((s.stage_num === 3 && s.chat_message) ? `Stage 3/13 — ${s.chat_message}` : (`Stage ${s.stage_num}/13 (${s.stage_name})` + (pr[1] > 0 ? ` — ${pr[0]}/${pr[1]} ${pr[2]}` : '')))
     : (s.state === 'error' ? (errLine || 'Error occurred — check Console Output below.')
        : (s.state === 'cancelled'
           ? (s.clips && s.clips.length
@@ -9825,7 +11618,7 @@ async function poll() {
   const shortEnc = encTxt.replace(/\s*\([^)]*\)/, '').trim() || encTxt;
   const n = s.net || {};
   $('sbEncoder').textContent = encTxt;
-  if ($('sidebarFoot')) $('sidebarFoot').title = `v${s.version || '1.0.0'} · ${encTxt}`;
+  if ($('sidebarFoot')) $('sidebarFoot').title = `v${s.version || '1.1.0'} · ${encTxt}`;
   if ($('aboutEngineInfo')) $('aboutEngineInfo').textContent = `Encoder: ${encTxt} | Dynamic Zoom: ${s.dyn_ok ? 'Yes' : 'No'} | QuickSync: ${s.qsv_ok ? 'Yes' : 'No'}`;
   if ($('abEncoder')) $('abEncoder').textContent = encTxt || 'Not detected';
   if ($('statEnc')) $('statEnc').textContent = shortEnc;
@@ -9848,8 +11641,11 @@ async function poll() {
     }
   }
 
-  if (s.peaks && s.peaks.length && shownJob !== s.job + '_' + s.batch_num) {
-    shownJob = s.job + '_' + s.batch_num;
+  const curRev = Number(s.peaks_rev || 0);
+  if (s.peaks && s.peaks.length && (shownJob !== s.job + '_' + s.batch_num + ':' + s.state || shownPeaksRev !== curRev)) {
+    const firstShow = (shownJob !== s.job + '_' + s.batch_num + ':' + s.state);
+    shownJob = s.job + '_' + s.batch_num + ':' + s.state;
+    shownPeaksRev = curRev;
     job = s.job;
     $('rev').hidden = false;
     if ($('revEmpty')) $('revEmpty').hidden = true;
@@ -9874,37 +11670,48 @@ async function poll() {
       if (cpeaks.length) {
         $('chatPeaksSummary').hidden = false;
         $('chatPeaksSummary').innerHTML =
-          `<div style="font-weight:600;color:var(--cyan);margin-bottom:4px">Detected Live Chat Peaks (${cpeaks.length})</div>` +
-          cpeaks.slice(0, 8).map(cp =>
-            `<div class="chat-pk-row"><span class="mono" style="font-weight:600">${fm(cp.t)}</span>` +
-            `<span class="pk-score-badge">Chat Score ${cp.chat_score}</span>` +
-            `<span class="mut">(${fm(cp.window_start)}–${fm(cp.window_end)}, ${cp.msg_count_win} msgs)</span>` +
-            (cp.reactions || []).map(rx => `<span class="chat-rx-tag">${escHtml(rx)}</span>`).join('') +
-            `</div>`
-          ).join('');
+          `<div style="font-weight:600;color:var(--cyan);margin-bottom:4px">Detected Reaction Peaks (${cpeaks.length})</div>` +
+          cpeaks.slice(0, 8).map(cp => {
+            const dr = cp.distinct_reactors || cp.msg_count_win || 0;
+            const multTxt = cp.spike_mult && cp.spike_mult > 1.1 ? `${cp.spike_mult}x · ` : '';
+            const zTxt = cp.z_score != null ? `z=${cp.z_score}` : `Score ${cp.chat_score}`;
+            const cmtTxt = cp.comment_likes > 0 ? ` · 👍 ${cp.comment_likes}` : '';
+            return `<div class="chat-pk-row"><span class="mono" style="font-weight:600">${fm(cp.t)}</span>` +
+              `<span class="pk-score-badge">${multTxt}${zTxt}</span>` +
+              `<span class="mut">(${fm(cp.window_start)}–${fm(cp.window_end)}, ${dr} reactors${cmtTxt})</span>` +
+              (cp.reactions || []).map(rx => `<span class="chat-rx-tag">${escHtml(rx)}</span>`).join('') +
+              `</div>`;
+          }).join('');
       } else {
         $('chatPeaksSummary').hidden = true;
         $('chatPeaksSummary').innerHTML = '';
       }
     }
-    $('peaks').innerHTML = s.peaks.map(p =>
-      `<label class="pk-card"><input type="checkbox" class="pk" value="${p.i}" checked onchange="updateSelCount()">` +
-      `<span class="pk-info"><span class="pk-top"><span class="pk-time">#${p.i} · ${fm(p.start)}–${fm(p.end)} (${p.dur}s)</span><span class="pk-score-badge">Score ${p.score}</span></span>` +
+    $('peaks').innerHTML = s.peaks.map((p, idx) => {
+      const scVal = Number(p.score || 0);
+      const scCls = scVal >= 85 ? '' : (scVal >= 65 ? ' mid' : ' lo');
+      const reactMeta = p.distinct_reactors > 0 ? ` · ${p.distinct_reactors} reactors` : '';
+      const spikeMeta = p.spike_mult > 1.1 ? ` · ${p.spike_mult}x spike` : (p.z_score ? ` · z=${p.z_score}` : '');
+      const cmtMeta = p.comment_likes > 0 ? ` · 👍 ${p.comment_likes} likes` : '';
+      return `<div class="pk-card${idx === 0 ? ' is-selected' : ''}" onclick="selectPeakCard(this, event)">` +
+      `<input type="checkbox" class="pk" value="${p.i}" checked onchange="updateSelCount()" onclick="event.stopPropagation()">` +
+      `<span class="pk-info"><span class="pk-top"><span class="pk-time">#${p.i} · ${p.hook_title ? escHtml(p.hook_title) : (fm(p.start) + '–' + fm(p.end))}</span><span class="pk-badges"><span class="pk-dur-pill">${fm(p.start)}–${fm(p.end)} (${p.dur}s)</span><span class="pk-score-badge${scCls}">Score ${p.score}</span></span></span>` +
       `<span class="pk-cat">${p.category}` + (p.reason ? ` · ${escHtml(p.reason)}` : '') + `</span>` +
-      `<span class="pk-sc">Context ${p.context_pts} · Audio ${p.audio_pts} · Visual ${p.visual_pts}` + (p.chat_score ? ` · Chat ${p.chat_score}` : '') + `</span>` +
+      `<span class="pk-sc">Hook ${p.hook_score} · Flow ${p.flow_score} · Meaning ${p.value_score}${reactMeta}${spikeMeta}${cmtMeta}</span>` +
       (p.chat_reactions && p.chat_reactions.length ? `<span class="pk-sc">` + p.chat_reactions.map(rx => `<span class="chat-rx-tag">${escHtml(rx)}</span>`).join(' ') + `</span>` : '') +
       (p.snippet ? `<span class="pk-snip">"${p.snippet.replace(/</g,'&lt;')}"</span>` : '') +
-      `</span></label>`
-    ).join('');
+      `</span></div>`;
+    }).join('');
     updateSelCount();
-    if (s.state === 'ready' || s.state === 'done') prev();
+    if (firstShow && (s.state === 'ready' || s.state === 'done')) prev();
   } else if (!s.peaks || !s.peaks.length) {
-    shownJob = '';
+    shownJob = ''; shownPeaksRev = -1;
     detectedCams = [];
     primaryCamOrig = '';
     if ($('revBody')) $('revBody').hidden = true;
     if ($('revEmpty')) $('revEmpty').hidden = false;
     if ($('peaks')) $('peaks').innerHTML = '';
+    updateSelCount();
     if ($('extraCamBoxes')) $('extraCamBoxes').innerHTML = '';
     if ($('chatPeaksSummary')) { $('chatPeaksSummary').hidden = true; $('chatPeaksSummary').innerHTML = ''; }
     if (!s.preview && $('img')) $('img').removeAttribute('src');
@@ -9957,7 +11764,7 @@ async function poll() {
 const TUT_STEPS = [
   {
     title: 'Welcome to Reelvyn ARC',
-    desc: 'Reelvyn ARC v1.0.0 is your standalone AI Highlight Shorts Studio. Discover viral moments, add captions, preserve gameplay facecams, and render vertical 1080×1920 Shorts right from this desktop window.',
+    desc: 'Reelvyn ARC v1.1.0 is your standalone AI Highlight Shorts Studio. Discover viral moments, add captions, preserve gameplay facecams, and render vertical 1080×1920 Shorts right from this desktop window.',
     tip: '<strong>Brand & Watermark:</strong> Your desktop interface uses the new <b>RA</b> app icon while your exported videos cleanly keep the dedicated Reelvyn watermark.',
     svg: '<polygon points="10 8 16 12 10 16 10 8" fill="currentColor" stroke="none"/><rect x="3" y="3" width="18" height="18" rx="4" stroke-width="1.8"/>'
   },
@@ -10172,6 +11979,16 @@ def init_backend(out_arg: str = "", logo_arg: str = "", allow_any_url: bool = Fa
         if not shutil.which(tool):
             raise RuntimeError(f"{tool} not found. Install FFmpeg or place {tool}.exe inside {os.path.join(exe_d, 'bin')}.")
     ffmpeg_selftest()
+    # Non-blocking background GitHub Releases update check on startup when configured
+    try:
+        u_cfg = CFG_STORE.load().get("updates", {}) if CFG_STORE else {}
+        if u_cfg.get("auto_check", True) and normalize_repo(u_cfg.get("github_repo") or ""):
+            threading.Timer(
+                4.0,
+                lambda: _run_update_check_bg(auto_download=bool(u_cfg.get("auto_download", True))),
+            ).start()
+    except Exception:
+        pass
     return LOGO
 
 
@@ -10198,8 +12015,8 @@ def main():
     except RuntimeError as e:
         sys.exit(str(e))
     url = f"http://127.0.0.1:{a.port}"
-    print(
-        f"\n{APP}: {url}\nOutputs: {OUT}\nTemp: {TEMP}\nModels: {MODELS}\nCache: {CACHE}\nLogs: {LOGS}\n"
+    _safe_print(
+        f"\n{APP} v{APP_VERSION}: {url}\nOutputs: {OUT}\nTemp: {TEMP}\nModels: {MODELS}\nCache: {CACHE}\nLogs: {LOGS}\n"
         f"FFmpeg: {FFMPEG_VER} | dynamic zoom: {'yes' if DYN_OK else 'NO'} | QuickSync (h264_qsv): {'yes' if QSV_OK else 'no'}\n"
         f"Network meter: {'on' if psutil else 'off'}\n"
         f"Logo: {os.path.abspath(LOGO)} ({'OK' if os.path.isfile(LOGO) else 'MISSING'})\n"

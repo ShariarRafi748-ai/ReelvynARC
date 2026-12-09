@@ -89,10 +89,33 @@ DANGLING_START_RE = re.compile(
     r"^(and|but|so|because|then|also|or|which|that's why|thats why|though|however|anyway|anyways|"
     r"yeah and|um|uh|like,|well,)\b", re.I,
 )
+FILLER_START_RE = re.compile(
+    r"^(um+|uh+|yeah+|yep|okay|ok|alright|right|so anyway|wait wait|like|well)\b[,.!\s]*$", re.I,
+)
+FRAGMENT_REASON_RE = re.compile(
+    r"\b(out[- ]of[- ]context|fragmented|unrelated|incomplete|no clear|random cut|mid[- ]sentence)\b", re.I,
+)
 DANGLING_END_RE = re.compile(
     r"\b(and|but|so|because|or|that|which|when|if|the|a|an|to|of|in|for|with|like|um|uh)\s*$", re.I,
 )
 TERMINAL_PUNCT_RE = re.compile(r"[.!?।\"']\s*$")
+
+
+def generate_hook_title(text: str, category: str = "Highlight") -> str:
+    """Extracts a crisp Opus Clip-style 4-9 word hook headline from the opening or peak line."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return f"{category or 'Highlight'} Moment"
+    parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", raw) if p.strip()]
+    best = parts[0] if parts else raw
+    for cand in parts[:3]:
+        if (HOOK_RE.search(cand) or QUESTION_RE.search(cand)) and len(cand.split()) >= 4:
+            best = cand
+            break
+    words = best.split()
+    if len(words) > 9:
+        best = " ".join(words[:9]).rstrip(",;:-") + "..."
+    return best[0].upper() + best[1:] if len(best) > 1 else best.upper()
 STOPWORDS = frozenset({
     "the", "a", "an", "and", "or", "but", "is", "are", "was", "were", "be", "been", "to", "of",
     "in", "on", "at", "for", "with", "it", "this", "that", "i", "you", "he", "she", "we", "they",
@@ -590,9 +613,17 @@ def refine_clip_bounds(center_t: float, target_len: float, transcript: list[dict
         is_bound = _is_sentence_boundary(prev_seg, seg)
         txt = (seg.get("text") or "").strip()
         dangling = bool(DANGLING_START_RE.match(txt))
+        filler_start = bool(FILLER_START_RE.match(txt)) or len(txt.split()) < 3
+        hook_hit = bool(HOOK_RE.search(txt) or QUESTION_RE.search(txt))
         dist = abs(s_t - raw_s)
-        # Strongly prefer true sentence starts that do NOT open with a dangling continuation word
-        quality = (4.0 if is_bound else 0.0) - (3.0 if dangling else 0.0) + (1.5 if HOOK_RE.search(txt) else 0.0) - dist * 0.35
+        # Opus Clip Hook-Snap: start cleanly on the hook/question line, skip dead filler openings
+        quality = (
+            (4.0 if is_bound else 0.0)
+            - (3.0 if dangling else 0.0)
+            - (2.5 if filler_start else 0.0)
+            + (3.0 if (hook_hit and not dangling) else 0.0)
+            - dist * 0.35
+        )
         start_candidates.append((quality, max(batch_start, s_t - 0.22)))
 
     if start_candidates:
@@ -889,8 +920,18 @@ def discover_and_rank_candidates(
                 else:
                     arc_bonus = 0.0
 
-                sem_pts = max(0.0, (best_sim - 0.15) * 48.0) - max(0.0, (neg_sim - 0.28) * 34.0)
-                c["sem_score"] = round(min(28.0, sem_pts), 2)
+                # Topic coherence check across candidate (rewards cohesive single-story flow vs random cuts)
+                coh_bonus = 0.0
+                segs_c = c.get("segs") or []
+                if len(segs_c) >= 3 and len(c["setup_text"].split()) >= 4 and len(c["payoff_text"].split()) >= 4:
+                    topic_sim = float(np.dot(setup_embs[idx], payoff_embs[idx]))
+                    if 0.32 <= topic_sim <= 0.85:
+                        coh_bonus = 4.0
+                    elif topic_sim < 0.14:
+                        coh_bonus = -5.0
+
+                sem_pts = max(0.0, (best_sim - 0.15) * 48.0) - max(0.0, (neg_sim - 0.28) * 34.0) + coh_bonus
+                c["sem_score"] = round(min(30.0, sem_pts), 2)
                 c["arc_score"] = round(arc_bonus, 2)
                 c["category"] = best_cat
                 if progress_cb and (idx + 1) % 4 == 0:
@@ -999,6 +1040,13 @@ def discover_and_rank_candidates(
         c["complete_pts"] = round(max(0.0, min(22.0, comp)), 2)
         c["hits"] = rx_hits
         c["reason"] = " · ".join(reasons[:2]) if reasons else ("Self-contained moment" if wc >= 12 else "High-energy reaction")
+        c["hook_title"] = generate_hook_title(txt, c.get("category", "Highlight"))
+        c["hook_score"] = int(max(10, min(99, round((12.0 if has_hook else 5.0) * 3.8 + min(12.0, ac_pts * 0.5) * 2.5))))
+        c["flow_score"] = int(max(10, min(99, round((c["complete_pts"] / 22.0) * 95.0))))
+        c["value_score"] = int(max(10, min(99, round((c["context_pts"] / 42.0) * 96.0))))
+        c["energy_score"] = int(max(10, min(99, round((c["audio_pts"] / max(1.0, ac_cap)) * 92.0))))
+        c["coherence_mult"] = 1.0
+        c["coherence_cap"] = 99.0
         c["pre_visual_score"] = round(c["audio_pts"] + c["context_pts"] + c["complete_pts"] + c["chat_pts"], 2)
 
     # Deduplicate overlapping candidate windows, keeping highest combined pre-visual score
@@ -1024,7 +1072,7 @@ def discover_and_rank_candidates(
 
 
 def blend_gemini_scores(candidates: list[dict], gemini_scores: dict[int, dict] | None) -> None:
-    """Blends Gemini's contextual entertainment score (0..40) with Local AI semantic context."""
+    """Blends Gemini's Opus-Clip-style 4-pillar score with Local AI context and enforces anti-fragmentation gating."""
     if not gemini_scores:
         return
     for idx, c in enumerate(candidates):
@@ -1033,19 +1081,413 @@ def blend_gemini_scores(candidates: list[dict], gemini_scores: dict[int, dict] |
         if not g:
             continue
         g_pts = max(0.0, min(40.0, float(g.get("gemini_score", 0.0))))
+        hk = max(0.0, min(25.0, float(g.get("hook_score", g_pts * 0.625))))
+        fl = max(0.0, min(25.0, float(g.get("flow_score", g_pts * 0.625))))
+        vl = max(0.0, min(25.0, float(g.get("value_score", g_pts * 0.625))))
+        ch = max(0.0, min(25.0, float(g.get("coherence_score", g_pts * 0.625))))
         local_ctx = float(c.get("context_pts", 0.0))
         c["local_context_pts"] = local_ctx
         c["gemini_pts"] = round(g_pts, 2)
-        c["context_pts"] = round(min(40.0, 0.70 * g_pts + 0.30 * local_ctx), 2)
+        c["context_pts"] = round(min(40.0, 0.72 * g_pts + 0.28 * local_ctx), 2)
         sp_bonus = float(g.get("setup_payoff", 5.0)) * 0.4
-        c["pre_visual_score"] = round(
-            float(c.get("audio_pts", 0.0)) + c["context_pts"] + min(18.0, float(c.get("complete_pts", 0.0)) * 0.8 + sp_bonus),
-            2,
-        )
+        c["hook_score"] = int(max(1, min(99, round((hk / 25.0) * 99.0))))
+        c["flow_score"] = int(max(1, min(99, round(((fl + ch) / 50.0) * 99.0))))
+        c["value_score"] = int(max(1, min(99, round((vl / 25.0) * 99.0))))
+        if g.get("hook_title"):
+            c["hook_title"] = str(g["hook_title"]).strip()[:72]
         if g.get("category"):
             c["category"] = g["category"]
         if g.get("reason"):
             c["reason"] = g["reason"]
+
+        cat_rsn = f"{c.get('category', '')} {c.get('reason', '')}"
+        is_fragmented = (ch <= 8.0) or (g_pts <= 10.0) or bool(FRAGMENT_REASON_RE.search(cat_rsn))
+        if is_fragmented:
+            c["coherence_mult"] = 0.42
+            c["coherence_cap"] = 39.0
+        else:
+            c["coherence_mult"] = 1.0
+            c["coherence_cap"] = 99.0
+
+        c["pre_visual_score"] = round(
+            float(c.get("audio_pts", 0.0)) + c["context_pts"] + min(18.0, float(c.get("complete_pts", 0.0)) * 0.8 + sp_bonus) + float(c.get("chat_pts", 0.0)),
+            2,
+        )
+
+
+# ---------------- Chat-First Steps 5, 6, 7, 8: Meaning, Framing, Virality, Prompt Re-Rank ----------------
+PROMPT_INTENT_GROUPS = [
+    (
+        ("fail", "choke", "loss", "lost", "died", "death", "rip", "bruh", "worst", "mistake", "embarrassing", "oof"),
+        {"l", "f", "rip", "bruh", "oof", "cooked", "choked", "fail", "💀", "😭"},
+    ),
+    (
+        ("win", "clutch", "best", "insane", "crazy", "pog", "gg", "victory", "comeback", "carry", "sick"),
+        {"w", "pog", "poggers", "pogchamp", "gg", "insane", "crazy", "clutch", "goat", "🔥", "👏", "hype"},
+    ),
+    (
+        ("funny", "laugh", "hilarious", "comedy", "joke", "roast", "meme", "crying", "funniest"),
+        {"lol", "lmao", "lmfao", "haha", "kekw", "lul", "omegalul", "rofl", "dead", "😂", "🤣", "💀", "laugh"},
+    ),
+    (
+        ("rage", "angry", "mad", "scream", "tilt", "tilted", "mald", "furious", "smash"),
+        {"wtf", "wth", "!!!", "?!", "bruh", "caps", "shock", "😱", "🤯"},
+    ),
+]
+
+
+def evaluate_peak_meaning(
+    slice_segs: list[dict],
+    start_t: float,
+    end_t: float,
+    minilm: MiniLMSemanticScorer | None = None,
+) -> dict:
+    """Step 5 Meaning Check: confirms genuine conversational/entertainment content via MiniLM + lexical depth
+    (not silence, music, loading screen, or pure meaningless yelling)."""
+    in_clip = [s for s in (slice_segs or []) if float(s["end"]) > start_t and float(s["start"]) < end_t]
+    txt = " ".join(str(s.get("text") or "").strip() for s in in_clip).strip()
+    dur = max(1.0, float(end_t) - float(start_t))
+    toks = re.findall(r"[a-zA-Z0-9\u0900-\u09FF']+", txt.lower())
+    wc = len(toks)
+    wps = wc / dur
+    richness = _lexical_richness(txt)
+    content_unique = {w for w in toks if len(w) >= 3 and w not in STOPWORDS}
+
+    if wc < 8 or wps < 0.32:
+        return {
+            "passed": False,
+            "meaning_score": 10.0,
+            "category": "Low Speech / Dead Air",
+            "hook_title": "Low Speech Clip",
+            "reject_reason": f"insufficient speech ({wc} words, {wps:.2f} w/s)",
+            "words_per_sec": round(wps, 2),
+            "lexical_richness": round(richness, 2),
+        }
+
+    if richness < 0.17 and len(content_unique) < 4:
+        return {
+            "passed": False,
+            "meaning_score": 16.0,
+            "category": "Repetitive Noise",
+            "hook_title": generate_hook_title(txt, "Moment"),
+            "reject_reason": f"pure repetition / yelling only (richness={richness:.2f})",
+            "words_per_sec": round(wps, 2),
+            "lexical_richness": round(richness, 2),
+        }
+
+    sem_pos = 0.25
+    sem_neg = 0.0
+    best_cat = "Highlight"
+    if minilm is not None and minilm.sess is not None and txt:
+        try:
+            emb = minilm.encode([txt[:512]])[0]
+            best_pos = -1.0
+            for cat, pmat in minilm.pos_embs.items():
+                s_val = float(np.max(pmat @ emb))
+                if s_val > best_pos:
+                    best_pos = s_val
+                    best_cat = cat
+            sem_pos = max(0.0, best_pos)
+            sem_neg = float(np.max(minilm.neg_emb @ emb)) if minilm.neg_emb is not None else 0.0
+        except Exception:
+            pass
+
+    if FILLER_RE.search(txt) and sem_pos - sem_neg < 0.08:
+        return {
+            "passed": False,
+            "meaning_score": 20.0,
+            "category": "Outro / Filler",
+            "hook_title": generate_hook_title(txt, "Filler"),
+            "reject_reason": "intro/outro/sponsor filler detected",
+            "words_per_sec": round(wps, 2),
+            "lexical_richness": round(richness, 2),
+        }
+
+    # Reaction vocabulary acts strictly as supporting evidence (never sole qualifier)
+    react_hits = len(REACTION_RE.findall(txt)) + (2 if LAUGH_RE.search(txt) else 0)
+    has_q_or_hook = bool(QUESTION_RE.search(txt) or HOOK_RE.search(txt))
+    support_pts = min(14.0, react_hits * 2.5 + (4.0 if has_q_or_hook else 0.0))
+
+    sem_pts = max(0.0, min(45.0, (sem_pos - 0.14) * 78.0 - max(0.0, sem_neg - 0.28) * 45.0 + 14.0))
+    substance_pts = min(28.0, richness * 42.0 + min(12.0, len(content_unique) * 0.85))
+    pace_pts = 12.0 if 1.4 <= wps <= 4.6 else (7.0 if 0.7 <= wps <= 5.5 else 3.0)
+    meaning_score = round(min(99.0, max(5.0, sem_pts + substance_pts + pace_pts + support_pts)), 1)
+
+    passed = meaning_score >= 34.0 and (sem_pos - sem_neg > -0.10 or len(content_unique) >= 6)
+    return {
+        "passed": bool(passed),
+        "meaning_score": meaning_score,
+        "category": best_cat,
+        "hook_title": generate_hook_title(txt, best_cat),
+        "reject_reason": "" if passed else f"low semantic substance ({meaning_score:.0f}/99)",
+        "words_per_sec": round(wps, 2),
+        "lexical_richness": round(richness, 2),
+    }
+
+
+def build_chat_first_clip_bounds(
+    spike_t: float,
+    target_len: float,
+    slice_segs: list[dict],
+    batch_start: float,
+    batch_end: float,
+    is_chat_spike: bool = True,
+) -> tuple[float, float, float]:
+    """Step 6 Setup->Peak->Payoff framing: accounts for 12-15s chat lag (`event_t ≈ spike - 13s`),
+    starts ~30s before the chat spike and ends ~10s after (scaled to target_len, hard-capped at 60s for Shorts),
+    and snaps start & end strictly to Whisper sentence/segment boundaries."""
+    req_len = float(target_len or 35.0)
+    hard_cap = 60.0 if req_len <= 60.0 else min(90.0, req_len)
+    min_dur = max(12.0, min(18.0, req_len * 0.55))
+    event_t = max(batch_start + 4.0, float(spike_t) - 13.0) if is_chat_spike else float(spike_t)
+
+    if is_chat_spike:
+        # Target ~30s before chat spike and ~10s after at ~40s; ~26s pre / ~9s post at 35s
+        scale = min(60.0, max(16.0, req_len))
+        pre_spike = min(35.0, max(16.0, scale * 0.75))
+        post_spike = min(14.0, max(6.0, scale * 0.25))
+        raw_s = max(batch_start, float(spike_t) - pre_spike)
+        raw_e = min(batch_end, float(spike_t) + post_spike)
+    else:
+        raw_s = max(batch_start, event_t - req_len * 0.45)
+        raw_e = min(batch_end, event_t + req_len * 0.55)
+
+    if raw_e - raw_s < min_dur:
+        raw_e = min(batch_end, raw_s + min_dur)
+        if raw_e - raw_s < min_dur:
+            raw_s = max(batch_start, raw_e - min_dur)
+
+    segs = sorted(slice_segs or [], key=lambda x: float(x["start"]))
+    if not segs:
+        if raw_e - raw_s > hard_cap:
+            raw_s = max(batch_start, raw_e - hard_cap)
+        return round(raw_s, 2), round(raw_e, 2), round(event_t, 2)
+
+    # Snap start to sentence boundary before event (preserve setup, never cut mid-sentence)
+    best_s = raw_s
+    start_cands: list[tuple[float, float]] = []
+    max_s_allowed = min(event_t - 4.0, float(spike_t) - (10.0 if is_chat_spike else 4.0))
+    for i, seg in enumerate(segs):
+        s_t = float(seg["start"])
+        if s_t < max(batch_start, raw_s - 10.0):
+            continue
+        if s_t > max(raw_s + 6.0, max_s_allowed):
+            break
+        prev_seg = segs[i - 1] if i > 0 else None
+        is_bound = _is_sentence_boundary(prev_seg, seg)
+        txt = (seg.get("text") or "").strip()
+        dangling = bool(DANGLING_START_RE.match(txt))
+        filler = bool(FILLER_START_RE.match(txt)) or len(txt.split()) < 3
+        hook_hit = bool(HOOK_RE.search(txt) or QUESTION_RE.search(txt))
+        qual = (5.0 if is_bound else 0.0) - (3.5 if dangling else 0.0) - (2.5 if filler else 0.0) + (2.5 if hook_hit else 0.0) - abs(s_t - raw_s) * 0.30
+        start_cands.append((qual, max(batch_start, s_t - 0.18)))
+
+    if start_cands:
+        start_cands.sort(key=lambda x: x[0], reverse=True)
+        best_s = start_cands[0][1]
+    else:
+        for seg in segs:
+            if float(seg["start"]) <= raw_s <= float(seg["end"]):
+                if float(seg["start"]) >= batch_start and (raw_s - float(seg["start"])) <= 8.0:
+                    best_s = max(batch_start, float(seg["start"]) - 0.18)
+                break
+
+    # Snap end to clean sentence termination after peak payoff (never cut mid-thought, <= hard_cap)
+    best_e = min(batch_end, best_s + hard_cap, raw_e)
+    min_end_req = max(best_s + min_dur, (float(spike_t) + 2.0) if is_chat_spike else (event_t + 3.0))
+    end_cands: list[tuple[float, float]] = []
+    for i, seg in enumerate(segs):
+        e_t = float(seg["end"])
+        if e_t < min(min_end_req - 2.0, raw_e - 6.0):
+            continue
+        if e_t > min(batch_end, best_s + hard_cap - 0.25):
+            break
+        nxt_seg = segs[i + 1] if i + 1 < len(segs) else None
+        gap_after = (float(nxt_seg["start"]) - e_t) if nxt_seg is not None else 1.2
+        txt = (seg.get("text") or "").strip()
+        has_term = bool(TERMINAL_PUNCT_RE.search(txt))
+        dangling_e = bool(DANGLING_END_RE.search(txt))
+        qual = (5.0 if has_term else 0.0) + (3.0 if gap_after >= 0.45 else 0.0) - (4.0 if dangling_e else 0.0) - abs(e_t - raw_e) * 0.28
+        end_cands.append((qual, min(batch_end, best_s + hard_cap, e_t + 0.28)))
+
+    if end_cands:
+        end_cands.sort(key=lambda x: x[0], reverse=True)
+        best_e = end_cands[0][1]
+    else:
+        for seg in segs:
+            if float(seg["start"]) < best_e < float(seg["end"]):
+                if float(seg["end"]) - best_s <= hard_cap:
+                    best_e = min(batch_end, float(seg["end"]) + 0.28)
+                break
+
+    # Final clamping inside [min_dur, hard_cap] without leaving speech truncated unnecessarily
+    if best_e - best_s > hard_cap:
+        best_s = max(batch_start, best_e - hard_cap)
+    if best_e - best_s < min_dur:
+        best_e = min(batch_end, best_s + min_dur)
+        if best_e - best_s < min_dur:
+            best_s = max(batch_start, best_e - min_dur)
+
+    return round(best_s, 2), round(best_e, 2), round(event_t, 2)
+
+
+def score_virality_v3(
+    clip_segs: list[dict],
+    start_t: float,
+    end_t: float,
+    peak_info: dict,
+    meaning_res: dict,
+    ac_slice: np.ndarray | None = None,
+) -> dict:
+    """Step 7 Virality Score (0-99) combining hook strength (first 3-5s), pacing, chat z-score/spike_mult,
+    distinct reacting users, comment-timestamp boost, and Step 5 meaning score."""
+    segs = [s for s in (clip_segs or []) if float(s["end"]) > start_t and float(s["start"]) < end_t]
+    dur = max(1.0, float(end_t) - float(start_t))
+
+    # Hook strength in first 4.5s
+    hook_cut = start_t + min(4.5, dur * 0.22)
+    hook_segs = [s for s in segs if float(s["start"]) < hook_cut]
+    hook_txt = " ".join(str(s.get("text") or "").strip() for s in hook_segs).strip()
+    first_txt = str(segs[0].get("text") or "").strip() if segs else ""
+    lead_gap = (float(segs[0]["start"]) - start_t) if segs else 4.0
+    has_hook = bool(HOOK_RE.search(hook_txt) or QUESTION_RE.search(hook_txt) or REACTION_RE.search(hook_txt))
+    clean_start = bool(first_txt) and not bool(DANGLING_START_RE.match(first_txt))
+    hook_score = int(max(15, min(99, round(
+        42.0
+        + (26.0 if has_hook else 0.0)
+        + (16.0 if clean_start else -10.0)
+        + (12.0 if lead_gap <= 1.2 else (-8.0 if lead_gap > 2.5 else 4.0))
+        + min(8.0, len(hook_txt.split()) * 0.8)
+    ))))
+
+    # Pacing & completeness
+    wps = float(meaning_res.get("words_per_sec", 0.0))
+    last_txt = str(segs[-1].get("text") or "").strip() if segs else ""
+    clean_end = bool(TERMINAL_PUNCT_RE.search(last_txt)) and not bool(DANGLING_END_RE.search(last_txt))
+    pace_core = 82.0 if 1.8 <= wps <= 4.2 else (65.0 if 1.0 <= wps <= 5.0 else 42.0)
+    flow_score = int(max(15, min(99, round(pace_core + (14.0 if clean_end else -6.0)))))
+
+    distinct_r = int(peak_info.get("distinct_reactors") or 0)
+    z_val = float(peak_info.get("z_score") or 0.0)
+    spike_mult = float(peak_info.get("spike_mult") or 1.0)
+    c_likes = int(peak_info.get("comment_likes") or 0)
+    c_boost = float(peak_info.get("comment_boost") or 0.0)
+    meaning_sc = float(meaning_res.get("meaning_score") or 40.0)
+
+    chat_pts = min(30.0, z_val * 3.4 + math.log1p(distinct_r) * 3.8 + min(8.0, max(0.0, spike_mult - 1.0) * 1.4)) if distinct_r > 0 else 0.0
+    cmt_pts = min(14.0, c_boost * 0.75 + (4.0 if c_likes >= 10 else 0.0)) if (c_boost > 0 or c_likes > 0) else 0.0
+    hook_pts = (hook_score / 99.0) * 18.0
+    pace_pts = (flow_score / 99.0) * 14.0
+    meaning_pts = (meaning_sc / 99.0) * 24.0
+
+    # Mild audio energy tie-breaker
+    ac_bonus = 0.0
+    if ac_slice is not None and len(ac_slice) > 0:
+        ac_bonus = min(6.0, max(0.0, float(np.percentile(ac_slice, 90)) * 0.25))
+
+    total = round(min(99.0, max(12.0, chat_pts + cmt_pts + hook_pts + pace_pts + meaning_pts + ac_bonus)), 1)
+
+    # Concise human reason line
+    r_parts: list[str] = []
+    if distinct_r > 0:
+        mult_lbl = f"{spike_mult:.1f}x" if spike_mult >= 1.5 else f"z={z_val:.1f}"
+        dom = str(peak_info.get("dominant_kind") or "reacting")
+        verb = {"laugh": "laughing", "hype": "hyped", "fail": "reacting (L/RIP)", "shock": "shocked"}.get(dom, "reacting")
+        r_parts.append(f"chat spike {mult_lbl}, {distinct_r} users {verb}")
+    if c_likes > 0 or c_boost > 0:
+        r_parts.append(f"liked timestamp ({c_likes} likes)" if c_likes > 0 else "liked timestamp")
+    if hook_score >= 76:
+        r_parts.append("strong hook")
+    if meaning_sc >= 70 and len(r_parts) < 3:
+        r_parts.append(meaning_res.get("category") or "meaningful moment")
+    if not r_parts:
+        r_parts.append(meaning_res.get("category") or "AI highlight")
+
+    energy_sc = int(max(15, min(99, round(min(99.0, 28.0 + chat_pts * 1.8 + ac_bonus * 4.0)))))
+    return {
+        "score": total,
+        "hook_score": hook_score,
+        "flow_score": flow_score,
+        "value_score": int(round(meaning_sc)),
+        "energy_score": energy_sc,
+        "reason": ", ".join(r_parts[:3]),
+        "context_pts": round(meaning_pts, 2),
+        "audio_pts": round(ac_bonus + 8.0, 2),
+        "complete_pts": round(pace_pts, 2),
+    }
+
+
+def rerank_peaks_with_prompt(
+    peaks: list[dict],
+    prompt: str,
+    minilm: MiniLMSemanticScorer | None = None,
+    models_dir: str = "",
+) -> list[dict]:
+    """Step 8 ClipAnything-style prompt re-ranker: embeds prompt with MiniLM and re-ranks already-found
+    peaks by semantic match + matching chat reaction vocabulary (e.g. fail -> L/F/RIP, win -> W/POG/GG)."""
+    q = str(prompt or "").strip()
+    if not q or not peaks:
+        return list(peaks or [])
+
+    q_lower = q.lower()
+    target_vocab: set[str] = set()
+    for triggers, vocab in PROMPT_INTENT_GROUPS:
+        if any(tr in q_lower for tr in triggers):
+            target_vocab |= vocab
+
+    own_scorer = False
+    scorer = minilm
+    if scorer is None or scorer.sess is None:
+        if models_dir:
+            scorer = MiniLMSemanticScorer(models_dir)
+            if scorer.load():
+                own_scorer = True
+            else:
+                scorer = None
+
+    try:
+        texts = [
+            " ".join(str(s.get("text") or "") for s in (p.get("segs") or []))[:512]
+            or str(p.get("snippet") or p.get("hook_title") or "")
+            for p in peaks
+        ]
+        sims = np.zeros(len(peaks), dtype=np.float32)
+        if scorer is not None and scorer.sess is not None:
+            q_emb = scorer.encode([q])[0]
+            t_embs = scorer.encode(texts)
+            sims = t_embs @ q_emb
+
+        reranked: list[dict] = []
+        for idx, p in enumerate(peaks):
+            cp = dict(p)
+            base_sc = float(cp.get("base_score") or cp.get("score") or 50.0)
+            cp["base_score"] = base_sc
+
+            # Chat reaction + transcript lexical overlap with prompt intent
+            rx_str = " ".join(str(r) for r in (cp.get("chat_reactions") or [])).lower()
+            tx_lower = texts[idx].lower()
+            vocab_hits = sum(1 for tok in target_vocab if tok in rx_str or re.search(rf"\b{re.escape(tok)}\b", tx_lower))
+            q_words = [w for w in re.findall(r"[a-z0-9]+", q_lower) if len(w) >= 3 and w not in STOPWORDS]
+            direct_hits = sum(1 for w in q_words if w in tx_lower or w in rx_str)
+
+            sem_norm = max(0.0, min(99.0, (float(sims[idx]) - 0.08) * 145.0 + 25.0)) if (scorer is not None and scorer.sess is not None) else 40.0
+            vocab_bonus = min(32.0, vocab_hits * 7.5 + direct_hits * 9.0)
+            prompt_match = round(min(99.0, max(5.0, sem_norm * 0.72 + vocab_bonus + 8.0)), 1)
+
+            cp["prompt_score"] = prompt_match
+            cp["score"] = round(min(99.0, max(10.0, prompt_match * 0.56 + base_sc * 0.44)), 1)
+            raw_rsn = str(cp.get("reason") or "")
+            raw_rsn = re.sub(r"^prompt match \(\d+%?\),\s*", "", raw_rsn)
+            cp["reason"] = f"prompt match ({int(round(prompt_match))}%), {raw_rsn}".strip(", ")
+            reranked.append(cp)
+
+        reranked.sort(key=lambda x: (-float(x["score"]), -float(x.get("prompt_score", 0.0))))
+        for new_i, item in enumerate(reranked, 1):
+            item["i"] = new_i
+        return reranked
+    finally:
+        if own_scorer and scorer is not None:
+            scorer.unload()
 
 
 # ---------------- Fast Frame Sampling, YuNet Facecam Detection & Visual Scoring ----------------

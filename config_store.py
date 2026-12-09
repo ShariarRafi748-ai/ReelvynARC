@@ -22,7 +22,7 @@ DEFAULT_SETTINGS = {
         "logo_opacity": 0.95,        # 0.15..1.0
         "logo_mx": 28,               # 8..120
         "logo_my": 28,               # 8..120
-        "logo_contrast": True,       # subtle translucent backdrop pill for contrast
+        "logo_contrast": False,      # pure transparent PNG by default (no dark backdrop pill)
     },
     "ai": {
         "ai_mode": "local",                  # "local" | "gemini" | "auto"
@@ -45,9 +45,10 @@ DEFAULT_SETTINGS = {
         "multi_facecam_auto": True,
     },
     "chat": {
-        "enabled": False,
+        "enabled": True,
         "pre_peak_window_sec": 20,
         "sensitivity": "medium",
+        "_chat_first_v1_migrated": True,
     },
     "gdrive": {
         "enabled": True,
@@ -62,9 +63,14 @@ DEFAULT_SETTINGS = {
     "storage": {
         "last_save_dir": "",
     },
+    "updates": {
+        "auto_check": True,
+        "auto_download": True,
+        "github_repo": "ShariarRafi748-ai/ReelvynARC",
+    },
     "onboarding": {
         "completed": False,
-        "version": "1.0.0",
+        "version": "1.1.0",
     },
 }
 
@@ -131,7 +137,7 @@ def _clamp_settings(cfg: dict) -> dict:
     b["logo_opacity"] = round(max(0.15, min(1.0, float(b.get("logo_opacity", 0.95)))), 2)
     b["logo_mx"] = int(max(8, min(120, int(b.get("logo_mx", 28)))))
     b["logo_my"] = int(max(8, min(120, int(b.get("logo_my", 28)))))
-    b["logo_contrast"] = bool(b.get("logo_contrast", True))
+    b["logo_contrast"] = bool(b.get("logo_contrast", False))
 
     ai = out["ai"]
     if ai.get("ai_mode") not in ("local", "gemini", "auto"):
@@ -159,7 +165,8 @@ def _clamp_settings(cfg: dict) -> dict:
     lay["multi_facecam_auto"] = bool(lay.get("multi_facecam_auto", True))
 
     chat = out["chat"]
-    chat["enabled"] = bool(chat.get("enabled", False))
+    chat["enabled"] = bool(chat.get("enabled", True))
+    chat["_chat_first_v1_migrated"] = bool(chat.get("_chat_first_v1_migrated", True))
     try:
         win_s = int(chat.get("pre_peak_window_sec", 20))
     except (TypeError, ValueError):
@@ -184,9 +191,15 @@ def _clamp_settings(cfg: dict) -> dict:
     lsd = str(st.get("last_save_dir", "") or "").strip()
     st["last_save_dir"] = os.path.abspath(lsd) if lsd else ""
 
+    upd = out["updates"]
+    upd["auto_check"] = bool(upd.get("auto_check", True))
+    upd["auto_download"] = bool(upd.get("auto_download", True))
+    upd_repo = str(upd.get("github_repo", "") or "").strip()[:160]
+    upd["github_repo"] = upd_repo or "ShariarRafi748-ai/ReelvynARC"
+
     ob = out["onboarding"]
     ob["completed"] = bool(ob.get("completed", False))
-    ob["version"] = str(ob.get("version", "1.0.0") or "1.0.0")[:20]
+    ob["version"] = str(ob.get("version", "1.1.0") or "1.1.0")[:20]
     return out
 
 
@@ -250,7 +263,24 @@ class ConfigStore:
                     raw = json.load(f)
             except Exception:
                 raw = {}
-            return _clamp_settings(raw)
+            cfg = _clamp_settings(raw)
+            b_raw = raw.get("branding") if isinstance(raw, dict) else {}
+            c_raw = raw.get("chat") if isinstance(raw, dict) else {}
+            migrated = False
+            if not isinstance(b_raw, dict) or not b_raw.get("_transparent_v2_migrated"):
+                cfg["branding"]["logo_contrast"] = False
+                cfg["branding"]["_transparent_v2_migrated"] = True
+                migrated = True
+            if not isinstance(c_raw, dict) or not c_raw.get("_chat_first_v1_migrated"):
+                cfg["chat"]["enabled"] = True
+                cfg["chat"]["_chat_first_v1_migrated"] = True
+                migrated = True
+            if migrated:
+                try:
+                    _atomic_write_json(self.settings_path, cfg)
+                except Exception:
+                    pass
+            return cfg
 
     def save(self, cfg: dict) -> dict:
         with _LOCK:
@@ -385,3 +415,14 @@ class ConfigStore:
             "connected": bool(cid and (tok or ref)),
             "client_id_masked": masked,
         }
+
+    def save_updates(self, patch: dict) -> dict:
+        clean_patch = {}
+        if "auto_check" in patch:
+            clean_patch["auto_check"] = bool(patch["auto_check"])
+        if "auto_download" in patch:
+            clean_patch["auto_download"] = bool(patch["auto_download"])
+        if "github_repo" in patch and patch["github_repo"] is not None:
+            clean_patch["github_repo"] = str(patch["github_repo"]).strip()[:160]
+        cfg = self.update_section("updates", clean_patch)
+        return copy.deepcopy(cfg.get("updates", DEFAULT_SETTINGS["updates"]))
