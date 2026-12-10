@@ -6,12 +6,14 @@ __pycache__/
 venv/
 *.egg-info/
 
-# Build outputs
+# Build outputs & binaries
 dist/
 build/ReelvynARC/
 build/redist/
 release/
 backups/
+*.exe
+*.zip
 
 # App runtime data (local only)
 config/
@@ -21,10 +23,17 @@ models/
 outputs/
 temp/
 temp_outputs/
+e2e_out/
+llama_bin/
+*.gguf
+*.onnx
+*.mp4
 
 # Secrets
 .env*
 *.bin
+settings.json
+gdrive_secret.bin
 
 # OS
 .DS_Store
