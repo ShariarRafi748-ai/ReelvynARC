@@ -91,7 +91,7 @@ def _http_json(
     timeout: float = 30.0,
     secrets_list: tuple[str, ...] = (),
 ) -> tuple[int, dict, dict]:
-    hdrs = {"User-Agent": "ReelvynARC/1.0.0"}
+    hdrs = {"User-Agent": "ReelvynARC/1.1.0"}
     if headers:
         hdrs.update(headers)
     attempts = 3 if method in ("GET", "POST") else 1
@@ -101,7 +101,10 @@ def _http_json(
         try:
             with _open_url(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="ignore")
-                parsed = json.loads(raw) if raw.strip() else {}
+                try:
+                    parsed = json.loads(raw) if raw.strip() else {}
+                except ValueError:
+                    raise GDriveError("api", int(getattr(resp, "status", 502)), f"Unexpected non-JSON response from Drive API: {_scrub(raw[-180:], *secrets_list)}")
                 return resp.status, parsed, dict(resp.headers.items())
         except urllib.error.HTTPError as he:
             raw = he.read().decode("utf-8", errors="ignore")
@@ -432,7 +435,11 @@ def upload_file_resumable(
     if total_bytes == 0:
         req = urllib.request.Request(loc, data=b"", headers={"Content-Length": "0", "Content-Type": mime_type}, method="PUT")
         with _open_url(req, timeout=30.0) as r:
-            res = json.loads(r.read().decode("utf-8") or "{}")
+            raw0 = r.read().decode("utf-8", errors="ignore")
+            try:
+                res = json.loads(raw0) if raw0.strip() else {}
+            except ValueError:
+                raise GDriveError("upload", 502, f"Unexpected non-JSON upload response: {_scrub(raw0[-160:], access_token)}")
         if progress_cb:
             progress_cb(100.0)
         return res
@@ -461,7 +468,10 @@ def upload_file_resumable(
                 try:
                     with _open_url(req, timeout=120.0) as resp:
                         raw = resp.read().decode("utf-8", errors="ignore")
-                        uploaded_obj = json.loads(raw) if raw.strip() else {"id": fname, "name": fname}
+                        try:
+                            uploaded_obj = json.loads(raw) if raw.strip() else {"id": fname, "name": fname}
+                        except ValueError:
+                            uploaded_obj = {"id": fname, "name": fname}
                         offset = end_byte + 1
                         break
                 except urllib.error.HTTPError as he:

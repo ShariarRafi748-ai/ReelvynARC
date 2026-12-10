@@ -1,4 +1,4 @@
-"""End-to-end Windows Desktop verification for Reelvyn ARC v1.0.0 (Installer, App, Uninstaller, Portable)."""
+"""End-to-end Windows Desktop verification for Reelvyn ARC v1.1.0 (Installer, App, Uninstaller, Portable)."""
 from __future__ import annotations
 
 import ctypes
@@ -17,8 +17,8 @@ import psutil
 
 ROOT = r"D:\ReelvynARC"
 RELEASE = os.path.join(ROOT, "release")
-INSTALLER = os.path.join(RELEASE, "ReelvynARC-Setup-1.0.0-win64.exe")
-PORTABLE_ZIP = os.path.join(RELEASE, "ReelvynARC-1.0.0-Portable-win64.zip")
+INSTALLER = os.path.join(RELEASE, "ReelvynARC-Setup-1.1.0-win64.exe")
+PORTABLE_ZIP = os.path.join(RELEASE, "ReelvynARC-1.1.0-Portable-win64.zip")
 
 TEST_INSTALL = os.path.join(RELEASE, "_test_install")
 TEST_OUT = os.path.join(RELEASE, "_test_out")
@@ -183,7 +183,7 @@ def main() -> int:
     ok_pe = (
         pe.get("CompanyName") == "Reelvyn ARC"
         and pe.get("ProductName") == "Reelvyn ARC"
-        and str(pe.get("FileVersion", "")).startswith("1.0.0")
+        and str(pe.get("FileVersion", "")).startswith("1.1.0")
         and os.path.isfile(os.path.join(TEST_INSTALL, "reelvyn.ico"))
     )
     record("EXE Metadata & Icon", ok_pe, json.dumps(pe))
@@ -216,7 +216,7 @@ def main() -> int:
             logo_len = len(r.read())
         ok_about = (
             about.get("application", {}).get("workspace") == "Desktop App (Installed)"
-            and about.get("application", {}).get("version") == "v1.0.0"
+            and about.get("application", {}).get("version") == "v1.1.0"
             and USER_DATA_DIR.lower() in rt.get("base_dir", "").lower()
             and html_len > 50000
             and logo_len > 10000

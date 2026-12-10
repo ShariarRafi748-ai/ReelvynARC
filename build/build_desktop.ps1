@@ -74,8 +74,9 @@ if (-not $Iscc) {
 }
 if (-not $Iscc) { throw 'Inno Setup 6 ISCC.exe not found' }
 
-$InstallerExe = Join-Path $ReleaseDir 'ReelvynARC-Setup-1.0.0-win64.exe'
-Remove-Item -Force $InstallerExe -ErrorAction SilentlyContinue
+$InstallerExe = Join-Path $ReleaseDir 'ReelvynARC-Setup-1.1.0-win64.exe'
+Remove-Item -Force (Join-Path $ReleaseDir 'ReelvynARC-Setup-*.exe') -ErrorAction SilentlyContinue
+Remove-Item -Force (Join-Path $ReleaseDir 'ReelvynARC-*-Portable-win64.zip') -ErrorAction SilentlyContinue
 
 & $Iscc (Join-Path $BuildDir 'ReelvynARC_Setup.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed' }
@@ -110,14 +111,14 @@ public static class ShellRefresh {
 
 Write-Host '=== 6. Packaging Portable ZIP build ==='
 $PortStage = Join-Path $ReleaseDir '_portable_stage\ReelvynARC-Portable'
-$PortZip = Join-Path $ReleaseDir 'ReelvynARC-1.0.0-Portable-win64.zip'
+$PortZip = Join-Path $ReleaseDir 'ReelvynARC-1.1.0-Portable-win64.zip'
 Remove-Item -Recurse -Force (Join-Path $ReleaseDir '_portable_stage') -ErrorAction SilentlyContinue
 Remove-Item -Force $PortZip -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $PortStage | Out-Null
 Copy-Item -Recurse -Force (Join-Path $DistApp '*') $PortStage
 Set-Content -Path (Join-Path $PortStage 'portable.flag') -Value 'Reelvyn ARC Portable Mode' -Encoding UTF8
 $PortReadme = @"
-Reelvyn ARC v1.0.0 - Portable Windows x64 Build
+Reelvyn ARC v1.1.0 - Portable Windows x64 Build
 ==============================================
 1. Extract the entire folder to any writable directory (avoid C:\Program Files).
 2. Double-click ReelvynARC.exe to launch.
@@ -128,8 +129,10 @@ Reelvyn ARC v1.0.0 - Portable Windows x64 Build
 "@
 Set-Content -Path (Join-Path $PortStage 'README_PORTABLE.txt') -Value $PortReadme -Encoding UTF8
 
-Compress-Archive -Path $PortStage -DestinationPath $PortZip -CompressionLevel Optimal
-Remove-Item -Recurse -Force (Join-Path $ReleaseDir '_portable_stage') -ErrorAction SilentlyContinue
+$ZipStageParent = Join-Path $ReleaseDir '_portable_stage'
+& $VenvPy -c "import os, sys, zipfile; stage, out_zip = sys.argv[1], sys.argv[2]; zf = zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6); [zf.write(os.path.join(dp, fn), os.path.relpath(os.path.join(dp, fn), stage)) for dp, _, fns in os.walk(stage) for fn in fns]; zf.close(); bad = zipfile.ZipFile(out_zip, 'r').testzip(); assert bad is None, f'Bad zip entry: {bad}'" $ZipStageParent $PortZip
+if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP creation failed' }
+Remove-Item -Recurse -Force $ZipStageParent -ErrorAction SilentlyContinue
 
 Write-Host '=== Build Complete ==='
 Get-ChildItem $ReleaseDir | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
