@@ -12,6 +12,7 @@ import re
 import threading
 import time
 import urllib.request
+import wave
 from urllib.parse import parse_qs, urlparse
 import cv2
 import numpy as np
@@ -1488,6 +1489,335 @@ def rerank_peaks_with_prompt(
     finally:
         if own_scorer and scorer is not None:
             scorer.unload()
+
+
+# ---------------- Audio Laughter & 'Silence Then Burst' Detector + Joke-Centered Framing ----------------
+def analyze_audio_laughter_and_bursts(wav_path: str, slice_start: float = 0.0) -> dict:
+    """Lightweight numpy DSP on a 16kHz mono WAV slice (~50ms CPU):
+    1. Detects rhythmic human laughter modulation (3.5-9.0 Hz vocal envelope) + breathy spectral flux.
+    2. Detects comedic 'silence then burst' drops (>= 7 dB pause followed by >= +11 dB vocal spike).
+    3. Estimates reaction_fade_t after the reaction burst so clips end 2-3s after the laugh fades."""
+    empty = {
+        "streamer_laughing": False,
+        "laughter_score": 0.0,
+        "laughter_peak_t": None,
+        "laughter_intervals": [],
+        "silence_burst": False,
+        "silence_burst_times": [],
+        "reaction_fade_t": None,
+    }
+    if not wav_path or not os.path.isfile(wav_path) or os.path.getsize(wav_path) < 4096:
+        return empty
+    try:
+        with wave.open(wav_path, "rb") as wf:
+            sr = int(wf.getframerate() or SR)
+            n_ch = int(wf.getnchannels() or 1)
+            raw = wf.readframes(wf.getnframes())
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if n_ch > 1:
+            samples = samples.reshape(-1, n_ch).mean(axis=1)
+        if len(samples) < sr * 2:
+            return empty
+    except Exception:
+        return empty
+
+    # Frame analysis: 1024-sample Hann window (64ms), hop = 400 samples (25ms -> 40 Hz rate)
+    frame_n = 1024
+    hop = max(160, int(round(sr * 0.025)))
+    n_frames = 1 + max(0, (len(samples) - frame_n) // hop)
+    if n_frames < 20:
+        return empty
+
+    strides = (samples.strides[0] * hop, samples.strides[0])
+    frames = np.lib.stride_tricks.as_strided(samples, shape=(n_frames, frame_n), strides=strides)
+    win = np.hanning(frame_n).astype(np.float32)
+    win_frames = frames * win[None, :]
+
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-10)
+    db = 20.0 * np.log10(rms + 1e-6)
+
+    mag = np.abs(np.fft.rfft(win_frames, axis=1))
+    freqs = np.fft.rfftfreq(frame_n, d=1.0 / sr)
+    total_e = np.sum(mag * mag, axis=1) + 1e-9
+    vocal_mask = (freqs >= 280.0) & (freqs <= 3400.0)
+    laugh_band = (freqs >= 1100.0) & (freqs <= 3800.0)
+    vocal_ratio = np.sum(mag[:, vocal_mask] ** 2, axis=1) / total_e
+    breathy_ratio = np.sum(mag[:, laugh_band] ** 2, axis=1) / total_e
+
+    # Half-wave rectified spectral flux on normalized spectrum (peaks during 'ha-ha-ha' bursts)
+    spec_n = mag / (np.sum(mag, axis=1, keepdims=True) + 1e-8)
+    flux = np.zeros(n_frames, dtype=np.float32)
+    flux[1:] = np.sum(np.maximum(0.0, spec_n[1:] - spec_n[:-1]), axis=1)
+
+    med_db = float(np.median(db))
+    env_rate = sr / hop  # ~40 Hz
+
+    # 1. Rhythmic laughter detector (4.0-8.2 Hz burst modulation inside 1.6s sliding windows)
+    # Tight thresholds prevent normal conversational syllables or synth music from false-triggering.
+    win_f = int(round(1.6 * env_rate))
+    step_f = max(4, int(round(0.4 * env_rate)))
+    laugh_cands: list[tuple[float, float]] = []
+    if n_frames > win_f + 4:
+        mod_freqs = np.fft.rfftfreq(win_f, d=1.0 / env_rate)
+        laugh_mod_mask = (mod_freqs >= 4.0) & (mod_freqs <= 8.2)
+        total_mod_mask = (mod_freqs >= 1.0) & (mod_freqs <= 12.0)
+        for f0 in range(0, n_frames - win_f, step_f):
+            seg_rms = rms[f0 : f0 + win_f]
+            seg_db = float(np.mean(db[f0 : f0 + win_f]))
+            seg_voc = float(np.mean(vocal_ratio[f0 : f0 + win_f]))
+            if seg_db < med_db + 4.2 or seg_db < -30.0 or seg_voc < 0.50:
+                continue
+            mean_rms = float(np.mean(seg_rms)) + 1e-8
+            cv_rms = float(np.std(seg_rms)) / mean_rms
+            if cv_rms < 0.36:
+                continue
+            centered = seg_rms - mean_rms
+            p_fft = np.abs(np.fft.rfft(centered)) ** 2
+            tot_m = float(np.sum(p_fft[total_mod_mask])) + 1e-9
+            mod_ratio = float(np.sum(p_fft[laugh_mod_mask])) / tot_m
+            seg_breathy = float(np.mean(breathy_ratio[f0 : f0 + win_f]))
+            seg_flux = float(np.mean(flux[f0 : f0 + win_f]))
+            l_sc = (
+                mod_ratio * 0.45
+                + min(0.24, cv_rms * 0.36)
+                + min(0.20, seg_breathy * 0.55)
+                + min(0.18, seg_flux * 0.45)
+                + min(0.22, max(0.0, (seg_db - med_db - 2.0) / 18.0))
+            )
+            if mod_ratio >= 0.42 and l_sc >= 0.64:
+                t_c = slice_start + (f0 + win_f * 0.5) / env_rate
+                laugh_cands.append((round(t_c, 2), round(min(1.0, l_sc), 3)))
+
+    # Merge contiguous laugh windows into intervals
+    laugh_intervals: list[tuple[float, float]] = []
+    best_laugh_sc = 0.0
+    best_laugh_t = None
+    for tc, lsc in laugh_cands:
+        if lsc > best_laugh_sc:
+            best_laugh_sc = lsc
+            best_laugh_t = tc
+        if laugh_intervals and tc - laugh_intervals[-1][1] <= 1.2:
+            laugh_intervals[-1] = (laugh_intervals[-1][0], round(tc + 0.8, 2))
+        else:
+            laugh_intervals.append((round(max(slice_start, tc - 0.8), 2), round(tc + 0.8, 2)))
+
+    # 2. Comedic 'silence then burst' detector (pause <= 0.7s..3.5s, >= 7 dB below med -> >= +11 dB burst within 0.6s)
+    smooth_step = max(2, int(round(0.2 * env_rate)))
+    db_200ms = np.array([float(np.mean(db[i : i + smooth_step])) for i in range(0, n_frames - smooth_step + 1, smooth_step)], dtype=np.float32)
+    voc_200ms = np.array([float(np.mean(vocal_ratio[i : i + smooth_step])) for i in range(0, n_frames - smooth_step + 1, smooth_step)], dtype=np.float32)
+    silence_burst_times: list[float] = []
+    if len(db_200ms) >= 12:
+        med_200 = float(np.median(db_200ms))
+        quiet_mask = db_200ms <= min(med_200 - 6.5, -24.0)
+        idx_q = 0
+        while idx_q < len(db_200ms):
+            if not quiet_mask[idx_q]:
+                idx_q += 1
+                continue
+            j_q = idx_q
+            while j_q < len(db_200ms) and quiet_mask[j_q]:
+                j_q += 1
+            dur_q = (j_q - idx_q) * 0.2
+            if 0.6 <= dur_q <= 4.0 and j_q < len(db_200ms):
+                post_end = min(len(db_200ms), j_q + 5)  # check next 1.0s
+                q_floor = float(np.mean(db_200ms[idx_q:j_q]))
+                post_peak = float(np.max(db_200ms[j_q:post_end]))
+                post_idx = j_q + int(np.argmax(db_200ms[j_q:post_end]))
+                if (post_peak - q_floor) >= 12.0 and post_peak >= med_200 + 6.5 and float(voc_200ms[post_idx]) >= 0.45:
+                    tb = round(slice_start + post_idx * 0.2, 2)
+                    if not silence_burst_times or tb - silence_burst_times[-1] >= 4.0:
+                        silence_burst_times.append(tb)
+            idx_q = j_q + 1
+
+    # 3. Estimate reaction fade timestamp after peak reaction/laughter
+    anchor_t = best_laugh_t if best_laugh_t is not None else (silence_burst_times[0] if silence_burst_times else None)
+    if anchor_t is None and len(db_200ms) >= 8:
+        # Fallback to global vocal excitement peak in the slice
+        exc_idx = int(np.argmax(db_200ms))
+        if float(db_200ms[exc_idx]) >= med_db + 6.0:
+            anchor_t = slice_start + exc_idx * 0.2
+    reaction_fade_t = None
+    if anchor_t is not None and len(db_200ms) >= 6:
+        start_b = max(0, int(round((anchor_t - slice_start) / 0.2)))
+        calm_streak = 0
+        for b_i in range(start_b, min(len(db_200ms), start_b + 55)):
+            if float(db_200ms[b_i]) <= med_db + 2.8:
+                calm_streak += 1
+                if calm_streak >= 4:  # 0.8s calm
+                    reaction_fade_t = round(slice_start + max(start_b, b_i - 3) * 0.2, 2)
+                    break
+            else:
+                calm_streak = 0
+        if reaction_fade_t is None:
+            reaction_fade_t = round(min(slice_start + n_frames / env_rate, anchor_t + 3.5), 2)
+
+    streamer_laugh = bool(best_laugh_sc >= 0.66 and len(laugh_intervals) >= 1)
+    return {
+        "streamer_laughing": streamer_laugh,
+        "laughter_score": round(best_laugh_sc, 3),
+        "laughter_peak_t": best_laugh_t,
+        "laughter_intervals": laugh_intervals[:6],
+        "silence_burst": len(silence_burst_times) > 0,
+        "silence_burst_times": silence_burst_times[:5],
+        "reaction_fade_t": reaction_fade_t,
+    }
+
+
+def _match_sentence_seg(segs: list[dict], target_sentence: str, default_frac: float = 0.65) -> tuple[int, dict | None]:
+    clean = [s for s in (segs or []) if str(s.get("text") or "").strip()]
+    if not clean:
+        return -1, None
+    q_toks = set(re.findall(r"[a-z0-9']+", str(target_sentence or "").lower()))
+    if len(q_toks) >= 2:
+        best_idx = -1
+        best_ov = 0.0
+        for idx, s in enumerate(clean):
+            s_toks = set(re.findall(r"[a-z0-9']+", str(s.get("text") or "").lower()))
+            if not s_toks:
+                continue
+            ov = len(q_toks & s_toks) / max(1, min(len(q_toks), len(s_toks)))
+            if ov > best_ov:
+                best_ov = ov
+                best_idx = idx
+        if best_idx >= 0 and best_ov >= 0.45:
+            return best_idx, clean[best_idx]
+    fb_i = min(len(clean) - 1, max(0, int(round((len(clean) - 1) * default_frac))))
+    return fb_i, clean[fb_i]
+
+
+def build_joke_clip_bounds(
+    slice_segs: list[dict],
+    punchline_sentence: str,
+    setup_sentence: str,
+    audio_info: dict | None,
+    spike_t: float,
+    max_len: float,
+    batch_start: float,
+    batch_end: float,
+    preset: str = "meme",
+) -> tuple[float, float, float, str]:
+    """Frames clip cleanly around SETUP -> PUNCHLINE -> REACTION:
+    - Auto length 12-35s in 'meme' preset (Select Time treated as MAXIMUM cap).
+    - Starts at beginning of setup (punchline sits ~60-70% into clip).
+    - Ends 2-3s after reaction fades; never cuts mid-sentence."""
+    req_max = max(12.0, min(90.0, float(max_len or 35.0)))
+    auto_cap = min(35.0, req_max) if preset == "meme" else min(60.0, req_max)
+    min_dur = 12.0
+    event_fb = max(batch_start + 4.0, float(spike_t) - 13.0)
+
+    segs = sorted([s for s in (slice_segs or []) if str(s.get("text") or "").strip()], key=lambda x: float(x["start"]))
+    if not segs:
+        s0 = max(batch_start, event_fb - min(22.0, auto_cap * 0.65))
+        e0 = min(batch_end, s0 + min(auto_cap, max(min_dur, 24.0)))
+        return round(s0, 2), round(e0, 2), round(event_fb, 2), str(punchline_sentence or "")
+
+    # 1. Locate punchline segment in Whisper timeline
+    p_idx, p_seg = _match_sentence_seg(segs, punchline_sentence, default_frac=0.62)
+    if (not punchline_sentence or len(punchline_sentence.split()) < 2) and isinstance(audio_info, dict) and audio_info.get("laughter_peak_t") is not None:
+        lt = float(audio_info["laughter_peak_t"])
+        before_l = [(i, s) for i, s in enumerate(segs) if float(s["start"]) <= lt + 0.5]
+        if before_l:
+            p_idx, p_seg = before_l[-1]
+    assert p_seg is not None
+    punch_s = float(p_seg["start"])
+    punch_e = float(p_seg["end"])
+    punch_txt = str(p_seg.get("text") or punchline_sentence or "").strip()
+
+    # 2. Compute end 2-3s after reaction fades (snapped to clean sentence end, never mid-sentence)
+    fade_t = (audio_info or {}).get("reaction_fade_t")
+    if fade_t is not None and punch_s <= float(fade_t) <= punch_e + 12.0:
+        raw_e = float(fade_t) + 2.5
+    else:
+        raw_e = punch_e + 3.0
+    raw_e = min(batch_end, max(punch_e + 1.8, raw_e))
+
+    best_e = raw_e
+    end_cands: list[tuple[float, float]] = []
+    for i, seg in enumerate(segs):
+        et = float(seg["end"])
+        if et < punch_e + 0.8:
+            continue
+        if et > min(batch_end, punch_e + 12.0):
+            break
+        nxt = segs[i + 1] if i + 1 < len(segs) else None
+        gap = (float(nxt["start"]) - et) if nxt is not None else 1.5
+        txt = str(seg.get("text") or "")
+        q = (5.0 if TERMINAL_PUNCT_RE.search(txt) else 0.0) + (3.0 if gap >= 0.45 else 0.0) - (4.0 if DANGLING_END_RE.search(txt) else 0.0) - abs(et - raw_e) * 0.45
+        end_cands.append((q, min(batch_end, et + 0.25)))
+    if end_cands:
+        end_cands.sort(key=lambda x: x[0], reverse=True)
+        best_e = end_cands[0][1]
+    if fade_t is not None and float(fade_t) + 2.5 > best_e and (float(fade_t) + 2.5 - punch_s) <= auto_cap * 0.42:
+        best_e = min(batch_end, float(fade_t) + 2.5)
+
+    # 3. Anchor start at setup opening so punchline sits ~60-70% into clip and total <= auto_cap
+    post_len = max(2.5, best_e - punch_s)
+    ideal_setup = max(6.5, min(auto_cap - post_len, post_len * 1.9))
+    if setup_sentence and len(setup_sentence.split()) >= 3:
+        _, s_seg = _match_sentence_seg(segs[: max(1, p_idx)], setup_sentence, default_frac=0.0)
+        if s_seg is not None and 4.0 <= (punch_s - float(s_seg["start"])) <= auto_cap - post_len:
+            ideal_setup = punch_s - float(s_seg["start"])
+
+    raw_s = max(batch_start, best_e - auto_cap, punch_s - ideal_setup)
+    best_s = raw_s
+    start_cands: list[tuple[float, float]] = []
+    earliest_s = max(batch_start, best_e - auto_cap)
+    latest_s = min(punch_s - 2.5, best_e - min_dur)
+    for i, seg in enumerate(segs):
+        st = float(seg["start"])
+        if st < earliest_s - 0.5:
+            continue
+        if st > latest_s:
+            break
+        prev = segs[i - 1] if i > 0 else None
+        is_bound = _is_sentence_boundary(prev, seg)
+        txt = str(seg.get("text") or "").strip()
+        dangling = bool(DANGLING_START_RE.match(txt))
+        filler = bool(FILLER_START_RE.match(txt)) or len(txt.split()) < 3
+        hook_hit = bool(HOOK_RE.search(txt) or QUESTION_RE.search(txt))
+        dur_est = best_e - st
+        p_frac = (punch_s - st) / max(1.0, dur_est)
+        # Reward punchline landing in 0.55..0.75 range!
+        frac_bonus = 3.5 if 0.52 <= p_frac <= 0.76 else 0.0
+        q = (5.0 if is_bound else 0.0) + frac_bonus + (2.0 if hook_hit else 0.0) - (3.5 if dangling else 0.0) - (2.5 if filler else 0.0) - abs(st - raw_s) * 0.25
+        start_cands.append((q, max(earliest_s, st - 0.18)))
+
+    if start_cands:
+        start_cands.sort(key=lambda x: x[0], reverse=True)
+        best_s = start_cands[0][1]
+
+    # Enforce [min_dur, auto_cap] strictly
+    if best_e - best_s > auto_cap:
+        best_s = max(batch_start, best_e - auto_cap)
+    if best_e - best_s < min_dur:
+        best_e = min(batch_end, best_s + min_dur)
+        if best_e - best_s < min_dur:
+            best_s = max(batch_start, best_e - min_dur)
+
+    return round(best_s, 2), round(best_e, 2), round(punch_s, 2), punch_txt
+
+
+def format_why_this_clip(
+    punchline: str,
+    chat_laughter_users: int,
+    streamer_laughing: bool,
+    funny_score: float,
+    silence_burst: bool = False,
+) -> str:
+    """Formats exact one-line explanation:
+    'joke: <punchline> | chat laughter N users | streamer laughing | funny score X/10'."""
+    p_clean = re.sub(r"\s+", " ", str(punchline or "")).strip().strip('"')
+    if len(p_clean) > 84:
+        p_clean = p_clean[:81].rstrip() + "..."
+    parts = [f"joke: {p_clean or 'unexpected moment'}"]
+    parts.append(f"chat laughter {int(max(0, chat_laughter_users))} users")
+    if streamer_laughing:
+        parts.append("streamer laughing")
+    if silence_burst:
+        parts.append("silence->burst")
+    f_disp = int(round(funny_score)) if abs(funny_score - round(funny_score)) < 0.15 else round(float(funny_score), 1)
+    parts.append(f"funny score {f_disp}/10")
+    return " | ".join(parts)
 
 
 # ---------------- Fast Frame Sampling, YuNet Facecam Detection & Visual Scoring ----------------

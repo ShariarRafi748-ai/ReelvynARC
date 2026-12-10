@@ -50,6 +50,11 @@ DEFAULT_SETTINGS = {
         "sensitivity": "medium",
         "_chat_first_v1_migrated": True,
     },
+    "humor": {
+        "clip_preset": "meme",        # "meme" (DEFAULT) | "highlights" | "clutch"
+        "llm_judge_enabled": True,    # Local Qwen2.5-1.5B-Instruct Q4 (auto-fallback to MiniLM)
+        "min_funny_score": 6,         # Reject < 6/10 in Meme / Funny preset
+    },
     "gdrive": {
         "enabled": True,
         "mode": "auto",               # "auto" | "sync" | "oauth"
@@ -174,6 +179,16 @@ def _clamp_settings(cfg: dict) -> dict:
     chat["pre_peak_window_sec"] = max(5, min(60, win_s))
     if chat.get("sensitivity") not in ("low", "medium", "high"):
         chat["sensitivity"] = "medium"
+
+    hum = out["humor"]
+    if hum.get("clip_preset") not in ("meme", "highlights", "clutch"):
+        hum["clip_preset"] = "meme"
+    hum["llm_judge_enabled"] = bool(hum.get("llm_judge_enabled", True))
+    try:
+        mf = int(hum.get("min_funny_score", 6))
+    except (TypeError, ValueError):
+        mf = 6
+    hum["min_funny_score"] = max(1, min(10, mf))
 
     gd = out["gdrive"]
     gd["enabled"] = bool(gd.get("enabled", True))

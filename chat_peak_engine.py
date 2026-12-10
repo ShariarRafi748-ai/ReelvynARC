@@ -15,15 +15,17 @@ import numpy as np
 PARSER_VERSION = 2
 
 UNICODE_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
-REACTION_EMOJI_SET = frozenset({"😂", "🤣", "💀", "😭", "😱", "🤯", "🔥", "😮", "😳", "👏", "💯", "💀"})
+LAUGH_EMOJI_SET = frozenset({"😂", "🤣", "💀", "😭"})
+REACTION_EMOJI_SET = frozenset({"😂", "🤣", "💀", "😭", "😱", "🤯", "🔥", "😮", "😳", "👏", "💯"})
 
 CHAT_LAUGH_RE = re.compile(
-    r"\b(lmao+|lmfao+|lol+|kekw|lulw?|omegalul|ha(?:ha)+|ahaha+|rofl|dead|i'?m crying|bro|xd+)\b",
+    r"\b(lmao+|lmfao+|lol+|kekw|lulw?|omegalul|ha(?:ha)+|ahaha+|rofl|dead|i'?m crying|im crying|"
+    r"bro|no way|aint no way|ain't no way|clip it|clip that|xd+)\b",
     re.I,
 )
 CHAT_HYPE_RE = re.compile(
-    r"\b(w+|pog(?:gers|champ)?|insane|crazy|no way|let'?s go|lets go|clip it|clip that|"
-    r"goat|clutch|gg|holy|sheesh|massive|cinema|peak|omg|oh my god|aint no way|ain't no way)\b",
+    r"\b(w+|pog(?:gers|champ)?|insane|crazy|let'?s go|lets go|"
+    r"goat|clutch|gg|holy|sheesh|massive|cinema|peak|omg|oh my god)\b",
     re.I,
 )
 CHAT_FAIL_RE = re.compile(
@@ -31,6 +33,21 @@ CHAT_FAIL_RE = re.compile(
     re.I,
 )
 CHAT_SHOCK_PUNCT_RE = re.compile(r"(\?\?\+|!!+|\?!|!\?|\bwtf\b|\bwth\b)", re.I)
+
+NON_FUNNY_EVENT_RE = re.compile(
+    r"\b(sub|subbed|resub|resubbed|subscriber|gifted(?:\s+\d+)?\s+subs?|gifted\s+a?\s*membership|"
+    r"new\s+member|tier\s*[123]|twitch\s*prime|prime\s*sub|months?\s*streak|"
+    r"donated|dono|donation|superchat|super\s*chat|tipped|\$\d{1,5}|"
+    r"raid|raiding|raiders|incoming\s+raid|welcome\s+raiders|host|hosting|"
+    r"followed|just\s+followed|new\s+follower|giveaway|raffle|!enter|!join|!ticket|!claim|!drop)\b",
+    re.I,
+)
+
+PRESET_WEIGHTS = {
+    "meme": {"laugh": 1.80, "fail": 1.05, "hype": 0.30, "other": 0.35},
+    "highlights": {"laugh": 1.15, "fail": 1.00, "hype": 1.00, "other": 0.70},
+    "clutch": {"laugh": 0.80, "fail": 0.75, "hype": 1.55, "other": 0.75},
+}
 
 GREETING_SOLO_RE = re.compile(
     r"^(?:"
@@ -222,6 +239,7 @@ def _parse_live_chat_ndjson(ndjson_path: str, check_cancel_fn=None, progress_cb=
                 elif "liveChatMembershipItemRenderer" in item:
                     rec = _extract_renderer_msg(item["liveChatMembershipItemRenderer"], is_paid=False)
                     rec["is_member"] = True
+                    rec["is_membership_event"] = True
                 else:
                     continue
                 if not rec["text"] and rec["emote_count"] == 0 and not rec["paid"]:
@@ -477,61 +495,115 @@ def _detect_timer_repeat_authors(messages: list[dict]) -> set[str]:
     return timer_bots
 
 
-def _is_greeting_or_sub_msg(text: str) -> bool:
-    t = re.sub(r"\s+", " ", str(text or "").strip())
+def _is_greeting_or_sub_msg(msg_or_text) -> bool:
+    if isinstance(msg_or_text, dict):
+        if msg_or_text.get("paid") or msg_or_text.get("is_membership_event"):
+            return True
+        text = str(msg_or_text.get("text") or "")
+    else:
+        text = str(msg_or_text or "")
+    t = re.sub(r"\s+", " ", text.strip())
     if not t:
         return False
     if GREETING_SOLO_RE.match(t):
         return True
     tl = t.lower()
-    if len(tl) <= 48 and any(p in tl for p in ("thanks for the sub", "thank you for the sub", "thanks for raiding", "welcome to the stream", "gifted a membership")):
+    if len(tl) <= 72 and any(
+        p in tl for p in (
+            "thanks for the sub", "thank you for the sub", "thanks for raiding",
+            "welcome to the stream", "gifted a membership", "thanks for the dono",
+            "thanks for donating", "just followed", "entered giveaway",
+        )
+    ):
+        return True
+    if NON_FUNNY_EVENT_RE.search(t) and not CHAT_LAUGH_RE.search(t) and not any(e in LAUGH_EMOJI_SET for e in UNICODE_EMOJI_RE.findall(t)):
         return True
     return False
 
 
-def _classify_reaction(msg: dict) -> tuple[bool, list[str], float]:
-    """Classifies whether a filtered viewer message expresses genuine reaction (laugh/hype/fail/shock/emote)."""
+def _is_non_funny_event_burst(win_raw_msgs: list[dict], context_msgs: list[dict], w_start: float, w_end: float) -> bool:
+    """Drops sub/donation/raid/follow/giveaway floods that lack genuine viewer laughter."""
+    if len(win_raw_msgs) < 4:
+        return False
+    event_authors: set[str] = set()
+    laugh_authors: set[str] = set()
+    all_authors: set[str] = set()
+    for m in win_raw_msgs:
+        ak = _norm_author_key(m)
+        all_authors.add(ak)
+        txt = str(m.get("text") or "")
+        emojis = m.get("emojis") or UNICODE_EMOJI_RE.findall(txt)
+        if m.get("paid") or m.get("is_membership_event") or NON_FUNNY_EVENT_RE.search(txt):
+            event_authors.add(ak)
+        if CHAT_LAUGH_RE.search(txt) or any(e in LAUGH_EMOJI_SET for e in emojis):
+            laugh_authors.add(ak)
+    n_auth = max(1, len(all_authors))
+    # Also check streamer/mod shoutout context (e.g. 'welcome raiders', 'thank you for the subs')
+    ctx_event = any(
+        (w_start - 15.0 <= float(cm["t"]) <= w_end) and bool(NON_FUNNY_EVENT_RE.search(str(cm.get("text") or "")))
+        for cm in context_msgs
+    )
+    ev_ratio = len(event_authors) / n_auth
+    if ev_ratio >= 0.35 and len(laugh_authors) < 3:
+        return True
+    if ctx_event and ev_ratio >= 0.20 and len(laugh_authors) < 3:
+        return True
+    return False
+
+
+def _classify_reaction(msg: dict, preset: str = "meme") -> tuple[bool, list[str], float, float]:
+    """Classifies viewer reaction and returns (is_react, tags, emoji_density, preset_weight)."""
     txt = str(msg.get("text") or "").strip()
     em_cnt = int(msg.get("emote_count") or 0)
     if em_cnt == 0 and txt:
         em_cnt = len(UNICODE_EMOJI_RE.findall(txt))
     rep_emote = bool(msg.get("repeated_single_emote"))
     emojis = msg.get("emojis") or UNICODE_EMOJI_RE.findall(txt)
+    laugh_emoji_hits = [e for e in emojis if e in LAUGH_EMOJI_SET]
     shock_emoji_hits = [e for e in emojis if e in REACTION_EMOJI_SET]
 
     tags: list[str] = []
     is_react = False
 
-    if CHAT_LAUGH_RE.search(txt):
+    if CHAT_LAUGH_RE.search(txt) or laugh_emoji_hits:
         is_react = True
         tags.append("laugh")
-    if shock_emoji_hits:
+    if shock_emoji_hits and "laugh" not in tags:
         is_react = True
         tags.append("emoji")
+    if CHAT_FAIL_RE.search(txt) or CHAT_SHOCK_PUNCT_RE.search(txt):
+        is_react = True
+        tags.append("fail")
     if CHAT_HYPE_RE.search(txt):
         is_react = True
         tags.append("hype")
-    if CHAT_FAIL_RE.search(txt):
-        is_react = True
-        tags.append("fail")
-    if CHAT_SHOCK_PUNCT_RE.search(txt):
-        is_react = True
-        tags.append("shock")
     if rep_emote or em_cnt >= 2:
         is_react = True
         tags.append("emote")
 
-    # ALL-CAPS short burst (not plain poll words YES/NO/TRUE/FALSE)
     alpha = [c for c in txt if c.isalpha()]
     words = txt.split()
     if 1 <= len(words) <= 6 and len(alpha) >= 3 and not SHORT_POLL_ANSWER_RE.match(txt):
         if sum(c.isupper() for c in alpha) / len(alpha) >= 0.80:
             is_react = True
-            if "hype" not in tags and "laugh" not in tags:
+            if "hype" not in tags and "laugh" not in tags and "fail" not in tags:
                 tags.append("caps")
 
-    density = float(min(6, em_cnt + (2 if rep_emote else 0)))
-    return is_react, tags, density
+    if not is_react:
+        return False, [], 0.0, 0.0
+
+    pw = PRESET_WEIGHTS.get(preset, PRESET_WEIGHTS["meme"])
+    if "laugh" in tags:
+        w = pw["laugh"] + (0.15 if laugh_emoji_hits else 0.0)
+    elif "fail" in tags:
+        w = pw["fail"]
+    elif "hype" in tags:
+        w = pw["hype"]
+    else:
+        w = pw["other"]
+
+    density = float(min(6, em_cnt + len(laugh_emoji_hits) + (2 if rep_emote else 0)))
+    return True, tags, density, float(w)
 
 
 def _norm_long_copypasta_key(text: str) -> str:
@@ -643,12 +715,15 @@ def detect_chat_peaks(
     max_peaks: int = 24,
     ignore_first_sec: float = 300.0,
     nms_gap_sec: float = 90.0,
+    preset: str = "meme",
 ) -> dict:
     """Chat-First Step 2:
-    Analyzes live chat in 10s sliding windows (5s step), filtering bots/mods/owner/greetings/timer-bots,
-    capping at 1 reaction per author per window, discounting copypasta, dropping Q&A answer bursts,
+    Analyzes live chat in 10s sliding windows (5s step), filtering bots/mods/owner/greetings/timer-bots
+    and non-funny sub/donation/raid/giveaway floods, capping at 1 reaction per author per window,
+    discounting copypasta, dropping Q&A answer bursts, weighting laughter > generic hype in 'meme' preset,
     normalizing via rolling median + MAD, and merging/NMS-selecting peaks >= 90s apart."""
     sens_k = sensitivity if sensitivity in SENSITIVITY_PRESETS else "medium"
+    preset_k = preset if preset in PRESET_WEIGHTS else "meme"
     cfg = SENSITIVITY_PRESETS[sens_k]
     dur_s = max(1.0, float(batch_end) - float(batch_start))
 
@@ -664,6 +739,7 @@ def detect_chat_peaks(
             "message_count": n_raw,
             "window_sec": 10,
             "sensitivity": sens_k,
+            "preset": preset_k,
             "peaks": [],
         }
 
@@ -671,10 +747,10 @@ def detect_chat_peaks(
     timer_bots = _detect_timer_repeat_authors(raw_in_batch)
     eff_ignore_sec = float(ignore_first_sec)
     if batch_start == 0.0 and dur_s < 360.0 and eff_ignore_sec > dur_s * 0.25:
-        # Respect test or short stream VODs under 6 minutes without dropping 80% of the video
         eff_ignore_sec = min(eff_ignore_sec, round(dur_s * 0.12, 1))
 
     context_msgs: list[dict] = []
+    non_bot_raw_msgs: list[dict] = []
     viewer_msgs: list[dict] = []
     for m in raw_in_batch:
         t = float(m.get("t", 0.0))
@@ -685,7 +761,8 @@ def detect_chat_peaks(
             continue
         if t < eff_ignore_sec:
             continue
-        if _is_greeting_or_sub_msg(str(m.get("text") or "")):
+        non_bot_raw_msgs.append(m)
+        if _is_greeting_or_sub_msg(m):
             continue
         viewer_msgs.append(m)
 
@@ -697,9 +774,11 @@ def detect_chat_peaks(
             "filtered_message_count": len(viewer_msgs),
             "window_sec": 10,
             "sensitivity": sens_k,
+            "preset": preset_k,
             "peaks": [],
         }
 
+    raw_nb_ts = np.array([float(m["t"]) for m in non_bot_raw_msgs], dtype=np.float64)
     viewer_ts = np.array([float(m["t"]) for m in viewer_msgs], dtype=np.float64)
     win_w = 10.0
     step_s = 5.0
@@ -712,18 +791,27 @@ def detect_chat_peaks(
             "message_count": n_raw,
             "window_sec": 10,
             "sensitivity": sens_k,
+            "preset": preset_k,
             "peaks": [],
         }
 
     win_scores = np.zeros(n_steps, dtype=np.float32)
     win_reactors = np.zeros(n_steps, dtype=np.float32)
     win_raw_reactors = np.zeros(n_steps, dtype=np.int32)
+    win_laugh_reactors = np.zeros(n_steps, dtype=np.int32)
     win_qa_dropped = np.zeros(n_steps, dtype=bool)
     win_meta: list[dict] = [{} for _ in range(n_steps)]
 
     prev_eff = 0.0
     for idx_w, w_s in enumerate(starts):
         w_e = float(w_s) + win_w
+        r0 = int(np.searchsorted(raw_nb_ts, float(w_s), side="left"))
+        r1 = int(np.searchsorted(raw_nb_ts, w_e, side="right"))
+        if r1 > r0 and _is_non_funny_event_burst(non_bot_raw_msgs[r0:r1], context_msgs, float(w_s), w_e):
+            win_qa_dropped[idx_w] = True
+            prev_eff = 0.0
+            continue
+
         j0 = int(np.searchsorted(viewer_ts, float(w_s), side="left"))
         j1 = int(np.searchsorted(viewer_ts, w_e, side="right"))
         if j1 <= j0:
@@ -737,69 +825,102 @@ def detect_chat_peaks(
             continue
 
         # Distinct reacting users (at most 1 contribution per user per 10s window)
-        author_react: dict[str, tuple[list[str], float, dict]] = {}
+        author_react: dict[str, tuple[list[str], float, float, dict]] = {}
         for m in sub_msgs:
-            is_r, tags, dens = _classify_reaction(m)
+            is_r, tags, dens, pw = _classify_reaction(m, preset=preset_k)
             if not is_r:
                 continue
             ak = _norm_author_key(m)
             prev_r = author_react.get(ak)
-            if prev_r is None or dens > prev_r[1]:
-                author_react[ak] = (tags, dens, m)
+            if prev_r is None or (pw, dens) > (prev_r[2], prev_r[1]):
+                author_react[ak] = (tags, dens, pw, m)
 
         if not author_react:
             prev_eff = 0.0
             continue
 
-        # Copypasta discount: long near-identical messages posted by >= 4 users count as 1.5 total instead of N
         pasta_groups: dict[str, list[str]] = collections.defaultdict(list)
-        non_pasta_cnt = 0
-        for ak, (_, _, m) in author_react.items():
+        weighted_sum = 0.0
+        discounted_cnt = 0
+        kept_msgs: list[dict] = []
+        laugh_cnt = 0
+        fail_cnt = 0
+        hype_only_cnt = 0
+
+        for ak, (tags, dens, pw, m) in author_react.items():
             pk = _norm_long_copypasta_key(str(m.get("text") or ""))
             if pk:
                 pasta_groups[pk].append(ak)
-            else:
-                non_pasta_cnt += 1
+                continue
+            weighted_sum += pw
+            discounted_cnt += 1
+            kept_msgs.append(m)
+            if "laugh" in tags:
+                laugh_cnt += 1
+            elif "fail" in tags:
+                fail_cnt += 1
+            elif "hype" in tags:
+                hype_only_cnt += 1
 
-        eff_reactors = float(non_pasta_cnt)
-        discounted_cnt = non_pasta_cnt
-        kept_msgs: list[dict] = [v[2] for ak, v in author_react.items() if not _norm_long_copypasta_key(str(v[2].get("text") or ""))]
+        eff_reactors = float(discounted_cnt)
         for pk, aks in pasta_groups.items():
             if len(aks) >= 4:
+                avg_pw = max(0.35, sum(author_react[a][2] for a in aks) / len(aks))
+                weighted_sum += 1.5 * avg_pw
                 eff_reactors += 1.5
                 discounted_cnt += 2
-                kept_msgs.append(author_react[aks[0]][2])
+                kept_msgs.append(author_react[aks[0]][3])
             else:
-                eff_reactors += float(len(aks))
-                discounted_cnt += len(aks)
-                kept_msgs.extend(author_react[ak][2] for ak in aks)
+                for a in aks:
+                    tg, _, pw_a, m_a = author_react[a]
+                    weighted_sum += pw_a
+                    eff_reactors += 1.0
+                    discounted_cnt += 1
+                    kept_msgs.append(m_a)
+                    if "laugh" in tg:
+                        laugh_cnt += 1
+                    elif "fail" in tg:
+                        fail_cnt += 1
+                    elif "hype" in tg:
+                        hype_only_cnt += 1
+
+        # In Meme/Funny preset, drop generic hype-only spikes that have almost no laughter or fail tags
+        if preset_k == "meme" and laugh_cnt < 2 and fail_cnt < 3:
+            win_scores[idx_w] = weighted_sum * 0.25
+            win_reactors[idx_w] = eff_reactors
+            win_raw_reactors[idx_w] = 0
+            prev_eff = eff_reactors
+            continue
 
         tag_counts: collections.Counter[str] = collections.Counter()
         dens_sum = 0.0
-        for ak, (tags, dens, _) in author_react.items():
+        for ak, (tags, dens, _, _) in author_react.items():
             dens_sum += dens
             for tg in tags:
                 tag_counts[tg] += 1
 
         emoji_density = dens_sum / max(1.0, float(len(author_react)))
-        vel_bonus = max(0.0, (eff_reactors - prev_eff)) * 0.16
+        vel_bonus = max(0.0, (eff_reactors - prev_eff)) * 0.14
         score_w = (
-            eff_reactors
-            + min(eff_reactors * 0.28, emoji_density * 1.15)
-            + min(eff_reactors * 0.22, vel_bonus)
+            weighted_sum
+            + min(weighted_sum * 0.25, emoji_density * 1.15)
+            + min(weighted_sum * 0.20, vel_bonus)
         )
 
         win_scores[idx_w] = float(score_w)
         win_reactors[idx_w] = float(eff_reactors)
         win_raw_reactors[idx_w] = int(discounted_cnt)
+        win_laugh_reactors[idx_w] = int(laugh_cnt)
         win_meta[idx_w] = {
             "msgs": kept_msgs,
             "tag_counts": dict(tag_counts),
             "raw_authors": int(len(author_react)),
+            "laugh_cnt": int(laugh_cnt),
+            "hype_cnt": int(hype_only_cnt),
+            "weighted_score": round(float(score_w), 2),
         }
         prev_eff = eff_reactors
 
-    # Stream-adaptive rolling median + MAD (~30 min context around each point, or full short stream)
     half_win = min(180, max(12, n_steps // 6))
     base_score = _rolling_median_1d(win_scores, half_win)
     base_react = _rolling_median_1d(win_reactors, half_win)
@@ -823,17 +944,17 @@ def detect_chat_peaks(
         return {
             "status": "low_activity",
             "status_message": (
-                f"Live Chat Replay analyzed ({n_raw:,} msgs, {sens_k} sensitivity): "
-                "no multi-user reaction spike exceeded baseline — using lightweight audio/comment peaks."
+                f"Live Chat Replay analyzed ({n_raw:,} msgs, {sens_k} sensitivity, {preset_k} preset): "
+                "no qualifying multi-user reaction spike exceeded baseline — using lightweight audio/comment peaks."
             ),
             "message_count": n_raw,
             "filtered_message_count": len(viewer_msgs),
             "window_sec": 10,
             "sensitivity": sens_k,
+            "preset": preset_k,
             "peaks": [],
         }
 
-    # Merge adjacent above-threshold windows (separated by <= 1 step) into contiguous spikes
     clusters: list[list[int]] = []
     for idx_w in above:
         if clusters and (idx_w - clusters[-1][-1]) <= 2:
@@ -843,7 +964,7 @@ def detect_chat_peaks(
 
     merged_candidates: list[dict] = []
     for cl in clusters:
-        best_i = max(cl, key=lambda i: (int(win_raw_reactors[i]), float(z_arr[i]), float(win_scores[i])))
+        best_i = max(cl, key=lambda i: (int(win_laugh_reactors[i]), int(win_raw_reactors[i]), float(z_arr[i]), float(win_scores[i])))
         w_s = round(float(starts[cl[0]]), 2)
         w_e = round(float(starts[cl[-1]]) + win_w, 2)
         t_pk = round(float(starts[best_i]) + win_w * 0.5, 2)
@@ -856,9 +977,15 @@ def detect_chat_peaks(
         msgs_pk = meta_i.get("msgs") or []
         reps = _extract_representative_reactions(msgs_pk, top_k=4)
         tags_c = meta_i.get("tag_counts") or {}
-        dom_tag = max(tags_c.items(), key=lambda kv: kv[1])[0] if tags_c else "reaction"
+        dom_tag = "laugh" if meta_i.get("laugh_cnt", 0) >= max(2, eff_r * 0.25) else (max(tags_c.items(), key=lambda kv: kv[1])[0] if tags_c else "reaction")
+        laugh_r = int(meta_i.get("laugh_cnt") or 0)
+        hype_r = int(meta_i.get("hype_cnt") or 0)
+        w_sc = float(meta_i.get("weighted_score") or eff_r)
 
-        raw_cs = (min(48.0, z_pk * 7.5) + min(36.0, eff_r * 1.15) + min(15.0, spike_mult * 2.2)) * cfg["scale"]
+        if preset_k == "meme":
+            raw_cs = (min(42.0, z_pk * 6.0) + min(40.0, laugh_r * 1.45 + max(0, eff_r - laugh_r - hype_r) * 0.7) + min(15.0, spike_mult * 1.8)) * cfg["scale"]
+        else:
+            raw_cs = (min(48.0, z_pk * 7.5) + min(36.0, eff_r * 1.15) + min(15.0, spike_mult * 2.2)) * cfg["scale"]
         chat_score = round(min(99.9, max(12.0, raw_cs)), 1)
         chat_pts = round(min(22.0, chat_score * 0.22), 2)
 
@@ -869,6 +996,9 @@ def detect_chat_peaks(
             "chat_score": chat_score,
             "chat_pts": chat_pts,
             "distinct_reactors": max(eff_r, raw_r),
+            "laughter_reactors": laugh_r,
+            "hype_reactors": hype_r,
+            "weighted_chat_score": round(w_sc, 2),
             "msg_count_win": max(eff_r, raw_r),
             "z_score": round(z_pk, 2),
             "spike_mult": spike_mult,
@@ -880,10 +1010,14 @@ def detect_chat_peaks(
             "comment_likes": 0,
             "comment_boost": 0.0,
             "origin": "live_chat",
+            "preset": preset_k,
         })
 
-    # Non-Maximum Suppression: peaks at least ~90s apart, ranked by z_score * log-reactor strength
-    merged_candidates.sort(key=lambda p: (p["z_score"] * 2.0 + math.log1p(p["distinct_reactors"])), reverse=True)
+    if preset_k == "meme":
+        merged_candidates.sort(key=lambda p: (p["laughter_reactors"] * 1.6 + p["weighted_chat_score"] * 0.5, p["z_score"]), reverse=True)
+    else:
+        merged_candidates.sort(key=lambda p: (p["z_score"] * 2.0 + math.log1p(p["distinct_reactors"])), reverse=True)
+
     chosen: list[dict] = []
     gap_req = max(10.0, float(nms_gap_sec))
     for cand in merged_candidates:
@@ -896,13 +1030,14 @@ def detect_chat_peaks(
     return {
         "status": "analyzed",
         "status_message": (
-            f"Live Chat Replay analyzed ({n_raw:,} msgs, {len(viewer_msgs):,} filtered viewer msgs): "
-            f"detected {len(chosen)} reaction spike(s)."
+            f"Live Chat Replay analyzed ({n_raw:,} msgs, {len(viewer_msgs):,} filtered, {preset_k} preset): "
+            f"detected {len(chosen)} spike(s)."
         ),
         "message_count": n_raw,
         "filtered_message_count": len(viewer_msgs),
         "window_sec": 10,
         "sensitivity": sens_k,
+        "preset": preset_k,
         "peaks": chosen,
     }
 
@@ -916,6 +1051,7 @@ def analyze_chat_peaks(
     max_peaks: int = 24,
     ignore_first_sec: float = 300.0,
     nms_gap_sec: float = 90.0,
+    preset: str = "meme",
 ) -> dict:
     """Backwards-compatible alias delegating to Chat-First `detect_chat_peaks`."""
     return detect_chat_peaks(
@@ -927,6 +1063,7 @@ def analyze_chat_peaks(
         max_peaks=max_peaks,
         ignore_first_sec=ignore_first_sec,
         nms_gap_sec=nms_gap_sec,
+        preset=preset,
     )
 
 

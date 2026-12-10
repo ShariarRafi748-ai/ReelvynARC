@@ -52,9 +52,11 @@ from arc_engine import (
     AcousticAccumulator,
     BatchSessionStore,
     MiniLMSemanticScorer,
+    analyze_audio_laughter_and_bursts,
     analyze_clip_facecam_bounds,
     blend_gemini_scores,
     build_chat_first_clip_bounds,
+    build_joke_clip_bounds,
     canonical_source_id,
     compute_acoustic_curve,
     compute_batches,
@@ -64,6 +66,7 @@ from arc_engine import (
     evaluate_peak_meaning,
     extract_youtube_video_id,
     fmt_hms,
+    format_why_this_clip,
     generate_hook_title,
     rerank_peaks_with_prompt,
     sample_segment_frames,
@@ -79,6 +82,7 @@ from chat_peak_engine import (
     merge_comment_timestamps,
 )
 from config_store import ConfigStore, DEFAULT_SETTINGS
+from local_humor_judge import LocalHumorJudge, load_humor_cache, save_humor_cache
 from gdrive_client import (
     CancelledUpload,
     GDriveError,
@@ -1185,8 +1189,9 @@ def transcribe_peak_slice(
     audio_url_cache: dict,
     slice_pre: float = 60.0,
     slice_post: float = 30.0,
-) -> tuple[list[dict], float, float, bool]:
-    """Downloads & transcribes ONLY [spike - 60s, spike + 30s], cached per (video_id, range, model)."""
+) -> tuple[list[dict], float, float, bool, dict]:
+    """Downloads & transcribes ONLY [spike - 60s, spike + 30s], cached per (video_id, range, model),
+    plus lightweight CPU audio laughter & silence->burst analysis."""
     sl_start = round(max(0.0, float(spike_t) - float(slice_pre)), 2)
     sl_end = round(min(float(duration), float(spike_t) + float(slice_post)), 2)
     if sl_end - sl_start < 15.0:
@@ -1204,17 +1209,20 @@ def transcribe_peak_slice(
                 and cached.get("canonical_id") == canonical_id
                 and cached.get("model") == w_id
                 and isinstance(cached.get("segs"), list)
+                and isinstance(cached.get("audio_humor"), dict)
             ):
-                return cached["segs"], float(cached.get("start", sl_start)), float(cached.get("end", sl_end)), True
+                return cached["segs"], float(cached.get("start", sl_start)), float(cached.get("end", sl_end)), True, cached["audio_humor"]
         except Exception:
             pass
 
     tmp_wav = os.path.join(TEMP, f"peak_slice_{uuid.uuid4().hex[:8]}.wav")
     segs: list[dict] = []
+    audio_humor: dict = {}
     try:
         ok = fetch_audio_slice_90s(src, sl_start, sl_end, tmp_wav, audio_url_cache)
         if not ok:
-            return [], sl_start, sl_end, False
+            return [], sl_start, sl_end, False, {}
+        audio_humor = analyze_audio_laughter_and_bursts(tmp_wav, slice_start=sl_start)
         check_cancel()
         sgen, _ = wm.transcribe(
             tmp_wav,
@@ -1252,7 +1260,11 @@ def transcribe_peak_slice(
         tmp_ck = cache_p + f".{uuid.uuid4().hex[:5]}.tmp"
         try:
             with open(tmp_ck, "w", encoding="utf-8") as f:
-                json.dump({"canonical_id": canonical_id, "model": w_id, "start": sl_start, "end": sl_end, "segs": segs}, f)
+                json.dump(
+                    {"canonical_id": canonical_id, "model": w_id, "start": sl_start, "end": sl_end,
+                     "segs": segs, "audio_humor": audio_humor},
+                    f,
+                )
             os.replace(tmp_ck, cache_p)
         except Exception:
             if os.path.isfile(tmp_ck):
@@ -1260,7 +1272,7 @@ def transcribe_peak_slice(
                     os.remove(tmp_ck)
                 except OSError:
                     pass
-        return segs, sl_start, sl_end, False
+        return segs, sl_start, sl_end, False, audio_humor
     finally:
         if os.path.isfile(tmp_wav):
             try:
@@ -2950,6 +2962,13 @@ def _execute_render_stage(sel_ids: set[int], cam, captions: bool, credit: str, m
                 "value_score": int(p.get("value_score") or 0),
                 "energy_score": int(p.get("energy_score") or 0),
                 "chat_score": round(float(p.get("chat_score") or 0.0), 1),
+                "funny_score": round(float(p.get("funny_score") or 0.0), 1),
+                "punchline": str(p.get("punchline") or ""),
+                "streamer_laughing": bool(p.get("streamer_laughing", False)),
+                "laughter_reactors": int(p.get("laughter_reactors") or 0),
+                "silence_burst": bool(p.get("silence_burst", False)),
+                "judge_engine": str(p.get("judge_engine") or ""),
+                "clip_preset": str(p.get("clip_preset") or "meme"),
             },
         )
         _mark_render_active(name, False)
@@ -2960,8 +2979,9 @@ def _execute_render_stage(sel_ids: set[int], cam, captions: bool, credit: str, m
             S["clips_done"] = len(already_rendered) + sum(1 for q in todo if clip_prog_map[q["i"]] >= 100.0)
             S["clip_pct"] = 100.0
             b_lbl = f" | Batch {batch_idx}" if batch_mode else ""
+            rsn_line = f" | {p['reason']}" if p.get("reason") else ""
             notes.append(f"{name}{b_lbl} @ {fmt_hms(c_start)} ({dur:.1f}s) | "
-                         f"score {p['score']:.1f} | {p.get('category', 'Highlight')}")
+                         f"score {p['score']:.1f} | {p.get('category', 'Highlight')}{rsn_line}")
             if sess_state is not None and STORE is not None:
                 sess_state.setdefault("partial_renders", {}).setdefault(str(batch_idx), {})[str(p["i"])] = name
                 STORE.save(S["source"], sess_state)
@@ -3157,11 +3177,12 @@ def _evaluate_candidate_slice(
     audio_url_cache: dict,
     ac_curve=None,
     audio_offset: float = 0.0,
+    preset: str = "meme",
 ) -> tuple[dict, bool, str, bool]:
     """Steps 4, 5, 6, 7 for ONE candidate peak: downloads & transcribes ONLY [spike-60s, spike+30s],
-    builds sentence-aligned SETUP->PEAK->PAYOFF bounds, checks content meaning, and computes Virality Score."""
+    runs lightweight audio laughter/burst DSP, builds sentence-aligned bounds, checks meaning, and scores."""
     spike_t = float(pk["t"])
-    slice_segs, _, _, was_cached = transcribe_peak_slice(
+    slice_segs, _, _, was_cached, audio_humor = transcribe_peak_slice(
         source, spike_t, duration, sess_dir, cid, whisper_model, wm, tx_lang, audio_url_cache,
     )
     is_chat = (pk.get("origin") == "live_chat")
@@ -3195,6 +3216,8 @@ def _evaluate_candidate_slice(
         "chat_pts": float(pk.get("chat_pts", 0.0)),
         "chat_score": float(pk.get("chat_score", 0.0)),
         "distinct_reactors": int(pk.get("distinct_reactors", 0)),
+        "laughter_reactors": int(pk.get("laughter_reactors", 0)),
+        "hype_reactors": int(pk.get("hype_reactors", 0)),
         "z_score": float(pk.get("z_score", 0.0)),
         "spike_mult": float(pk.get("spike_mult", 1.0)),
         "comment_likes": int(pk.get("comment_likes", 0)),
@@ -3217,6 +3240,15 @@ def _evaluate_candidate_slice(
         "off": 0.0,
         "tmp": False,
         "segs": clip_segs,
+        "slice_segs": slice_segs,
+        "audio_humor": audio_humor or {},
+        "streamer_laughing": bool((audio_humor or {}).get("streamer_laughing")),
+        "laughter_score": float((audio_humor or {}).get("laughter_score", 0.0)),
+        "silence_burst": bool((audio_humor or {}).get("silence_burst")),
+        "funny_score": 0.0,
+        "punchline": "",
+        "judge_engine": "",
+        "clip_preset": preset,
         "hits": int(pk.get("distinct_reactors", 0)),
     }
     return cand, bool(meaning["passed"]), str(meaning.get("reject_reason") or ""), was_cached
@@ -3240,6 +3272,7 @@ def _to_pub_peak_entry(c: dict, rank_i: int) -> dict:
         "chat_pts": c.get("chat_pts", 0.0),
         "chat_score": c.get("chat_score", 0.0),
         "distinct_reactors": c.get("distinct_reactors", 0),
+        "laughter_reactors": c.get("laughter_reactors", 0),
         "z_score": c.get("z_score", 0.0),
         "spike_mult": c.get("spike_mult", 1.0),
         "comment_likes": c.get("comment_likes", 0),
@@ -3252,6 +3285,12 @@ def _to_pub_peak_entry(c: dict, rank_i: int) -> dict:
         "flow_score": int(c.get("flow_score", 0) or 0),
         "value_score": int(c.get("value_score", 0) or 0),
         "energy_score": int(c.get("energy_score", 0) or 0),
+        "funny_score": round(float(c.get("funny_score", 0.0) or 0.0), 1),
+        "punchline": str(c.get("punchline") or ""),
+        "streamer_laughing": bool(c.get("streamer_laughing", False)),
+        "silence_burst": bool(c.get("silence_burst", False)),
+        "judge_engine": str(c.get("judge_engine") or ""),
+        "clip_preset": str(c.get("clip_preset") or "meme"),
         "origin": c.get("origin", "live_chat"),
         "snippet": c.get("snippet", ""),
         "seg": c.get("seg", ""),
@@ -3264,7 +3303,7 @@ def _to_pub_peak_entry(c: dict, rank_i: int) -> dict:
 
 def job_analyze(
     source, top, ln, min_score, whisper_model, batch_idx, auto_make, render_cfg, resume_flag, job,
-    chat_cfg=None, multi_cam_auto=None, clip_prompt="",
+    chat_cfg=None, multi_cam_auto=None, clip_prompt="", humor_cfg=None,
 ):
     global DB, SP, AUDIO_OFFSET
     mon = ResourceMonitor()
@@ -3288,6 +3327,14 @@ def job_analyze(
         chat_sens = ef_chat.get("sensitivity", "medium")
         if chat_sens not in ("low", "medium", "high"):
             chat_sens = "medium"
+        ef_humor = dict(all_cfg.get("humor") or DEFAULT_SETTINGS["humor"])
+        if isinstance(humor_cfg, dict):
+            ef_humor.update({k: v for k, v in humor_cfg.items() if v is not None})
+        clip_preset = ef_humor.get("clip_preset", "meme")
+        if clip_preset not in ("meme", "highlights", "clutch"):
+            clip_preset = "meme"
+        llm_judge_enabled = bool(ef_humor.get("llm_judge_enabled", True))
+        min_funny_score = float(ef_humor.get("min_funny_score", 6) or 6)
         use_multi_cam = bool(all_cfg.get("layout", {}).get("multi_facecam_auto", True)) if multi_cam_auto is None else bool(multi_cam_auto)
         prompt_str = str(clip_prompt or "").strip()[:200]
 
@@ -3424,6 +3471,7 @@ def job_analyze(
             chat_an = detect_chat_peaks(
                 chat_dl["messages"], batch_start=b_start, batch_end=b_end,
                 window_sec=10, sensitivity=chat_sens, max_peaks=max(top + 10, 24),
+                preset=clip_preset,
             )
             cand_peaks = merge_comment_timestamps(chat_an.get("peaks") or [], comment_ts, b_start, b_end)
             S["chat_status"] = chat_an.get("status", "analyzed")
@@ -3436,10 +3484,10 @@ def job_analyze(
         set_stage("Analysing chat", 1, 1, "windows", "chat")
         timings["chat_analysis_sec"] = round(time.time() - t_step, 2)
 
-        # Lightweight acoustic fallback ONLY if no usable chat+comment peaks (NEVER runs full-video Whisper!)
+        # Lightweight acoustic fallback if chat+comment peaks are sparse (<5 candidates) so judge inspects diverse peaks
         feats = None
         ac_curve = None
-        if len(cand_peaks) < max(2, top):
+        if len(cand_peaks) < max(5, top + 3):
             t_fb = time.time()
             set_stage("Finding peaks", 0, round(b_end - fetch_start), "sec audio", "discovery", display_name="Finding peaks")
             log("  Chat peaks absent or sparse — running lightweight audio spike scan (zero full-video transcription)...")
@@ -3465,9 +3513,9 @@ def job_analyze(
             if all(abs(float(pk["t"]) - float(pm.get("center", -9999))) >= float(ln) * 0.70 for pm in prior)
         ] or list(cand_peaks)
 
-        # STEP 4, 5, 6, 7: Transcribe ONLY 90s slices around top ranked peaks + stream results live into UI
+        # STEP 4, 5, 6, 7: Transcribe ONLY 90s slices around top ranked peaks + run audio laughter DSP
         t_tx0 = time.time()
-        eval_cap = min(len(filtered_cands), (max(top + 5, 8) if prompt_str else (top + 6)))
+        eval_cap = min(len(filtered_cands), (max(8, top + 2) if (clip_preset == "meme" or prompt_str) else (top + 6)))
         eval_list = filtered_cands[:eval_cap]
         unconsumed_spares = filtered_cands[eval_cap:]
         audio_url_cache: dict = {}
@@ -3480,14 +3528,14 @@ def job_analyze(
         accepted: list[dict] = []
         rejected_reserve: list[dict] = []
         try:
+            need_full_pool = (clip_preset == "meme") or bool(prompt_str)
             for idx_e, pk in enumerate(eval_list, 1):
                 check_cancel()
                 t_one = time.time()
-                tgt_disp = max(top, len(accepted) + 1)
                 set_stage(
-                    "Transcribing peaks", idx_e - 1, max(1, min(len(eval_list), top if not prompt_str else len(eval_list))),
+                    "Transcribing peaks", idx_e - 1, max(1, len(eval_list) if need_full_pool else min(len(eval_list), top)),
                     "peaks", "transcript",
-                    display_name=f"Transcribing peak {idx_e}/{min(len(eval_list), top + (3 if rejected_reserve else 0))}",
+                    display_name=f"Transcribing peak {idx_e}/{len(eval_list) if need_full_pool else min(len(eval_list), top + (3 if rejected_reserve else 0))}",
                 )
                 cand_item, passed, rej_rsn, was_cached = _evaluate_candidate_slice(
                     source=source, pk=pk, duration=meta["duration"],
@@ -3495,6 +3543,7 @@ def job_analyze(
                     sess_dir=sess_dir, cid=cid, whisper_model=w_id,
                     wm=wm, tx_lang=tx_lang, minilm=minilm,
                     audio_url_cache=audio_url_cache, ac_curve=ac_curve, audio_offset=fetch_start,
+                    preset=clip_preset,
                 )
                 dt_p = time.time() - t_one
                 if passed:
@@ -3503,10 +3552,9 @@ def job_analyze(
                     with STATE_LOCK:
                         S["peaks"] = [_to_pub_peak_entry(c, r_i) for r_i, c in enumerate(accepted[:top], 1)]
                         S["peaks_rev"] = int(S.get("peaks_rev", 0)) + 1
-                    log(f"  [Peak {len(accepted)}/{top}] {fmt_hms(cand_item['start'])}-{fmt_hms(cand_item['end'])} "
+                    log(f"  [Peak {len(accepted)}/{len(eval_list) if need_full_pool else top}] {fmt_hms(cand_item['start'])}-{fmt_hms(cand_item['end'])} "
                         f"Score {cand_item['score']} ({'cached' if was_cached else f'{dt_p:.1f}s'}) — {cand_item['reason']}")
-                    if not prompt_str and len(accepted) >= top:
-                        # Record any remaining unevaluated items from eval_list + spares for optional Deep Search
+                    if not need_full_pool and len(accepted) >= top:
                         unconsumed_spares = eval_list[idx_e:] + unconsumed_spares
                         break
                 else:
@@ -3518,28 +3566,192 @@ def job_analyze(
             except Exception:
                 pass
             gc.collect()
-            if minilm is not None and not prompt_str:
-                minilm.unload()
-                minilm = None
 
         timings["peak_transcribe_sec"] = round(time.time() - t_tx0, 2)
         S["spare_candidates"] = unconsumed_spares
 
-        # Top up only if strict meaning filter left fewer than `top`
-        if len(accepted) < top and rejected_reserve:
+        # Local "Is It Funny" Judge + Joke-Centered Clip Framing (runs AFTER Whisper is unloaded to keep RAM low)
+        t_hg0 = time.time()
+        to_judge = (accepted + rejected_reserve[:max(0, 8 - len(accepted))])[:8]
+        if to_judge:
+            h_cache = load_humor_cache(sess_dir, cid)
+            judge = LocalHumorJudge(MODELS, enabled=llm_judge_enabled, allow_download=True, log_fn=log)
+            _, judge_engine = judge.load()
+            log(f"Stage 5b: Judging top {len(to_judge)} candidate(s) with {judge_engine} (preset={clip_preset})...")
+            funny_pass: list[dict] = []
+            funny_rej: list[dict] = []
+            try:
+                for c in to_judge:
+                    check_cancel()
+                    s_segs = c.get("slice_segs") or c.get("segs") or []
+                    ck = f"{cid}:{clip_preset}:{int(round(c['t']))}:{int(llm_judge_enabled)}:{judge.engine_name}"
+                    if isinstance(h_cache.get(ck), dict):
+                        jres = dict(h_cache[ck])
+                    else:
+                        jres = judge.judge_candidate(
+                            s_segs,
+                            chat_laughter_cnt=int(c.get("laughter_reactors") or 0),
+                            audio_info=c.get("audio_humor"),
+                            preset=clip_preset,
+                            minilm=minilm,
+                        )
+                        h_cache[ck] = dict(jres)
+
+                    c_s, c_e, ev_t, punch_txt = build_joke_clip_bounds(
+                        s_segs,
+                        punchline_sentence=jres.get("punchline_sentence", ""),
+                        setup_sentence=jres.get("setup_sentence", ""),
+                        audio_info=c.get("audio_humor"),
+                        spike_t=float(c.get("chat_peak_t") or c["t"]),
+                        max_len=float(ln),
+                        batch_start=b_start,
+                        batch_end=b_end,
+                        preset=clip_preset,
+                    )
+                    clip_segs = [s for s in s_segs if float(s["end"]) > c_s and float(s["start"]) < c_e]
+                    full_txt = " ".join(str(s.get("text") or "").strip() for s in clip_segs).strip()
+                    f_sc = float(jres.get("funny_score", 0.0) or 0.0)
+                    laugh_users = int(c.get("laughter_reactors") or 0)
+                    if len(full_txt.split()) < 14 and laugh_users < 15:
+                        f_sc = min(f_sc, 2.5)
+                    s_laugh = bool(c.get("streamer_laughing", False))
+                    s_burst = bool(c.get("silence_burst", False))
+                    punch_final = (punch_txt or jres.get("punchline_sentence") or "").strip()
+
+                    if clip_preset == "meme":
+                        synergy = 10.0 if (s_laugh and laugh_users >= 3) else 0.0
+                        raw_sc = (
+                            f_sc * 6.8
+                            + min(18.0, laugh_users * 0.65)
+                            + (8.0 if s_laugh else 0.0)
+                            + synergy
+                            + (5.0 if s_burst else 0.0)
+                            + min(6.0, float(c.get("comment_boost", 0.0)) * 0.5)
+                            + float(c.get("base_score", 40.0)) * 0.12
+                        )
+                    else:
+                        raw_sc = float(c.get("base_score", 40.0)) + (f_sc - 5.0) * 1.5
+                    meme_sc = round(min(99.0, max(10.0, raw_sc)), 1)
+
+                    c["start"] = c_s
+                    c["end"] = c_e
+                    c["dur"] = round(c_e - c_s, 2)
+                    c["t"] = round(ev_t, 2)
+                    c["center"] = round(ev_t, 2)
+                    c["segs"] = clip_segs
+                    c["text"] = full_txt
+                    c["snippet"] = full_txt[:96] + ("..." if len(full_txt) > 96 else "")
+                    c["funny_score"] = round(f_sc, 1)
+                    c["punchline"] = punch_final
+                    c["what_happened"] = str(jres.get("what_happened") or "")[:180]
+                    c["funny_type"] = str(jres.get("funny_type") or "none")
+                    c["judge_engine"] = str(jres.get("engine") or judge.engine_name)
+                    c["score"] = meme_sc
+                    c["base_score"] = meme_sc
+                    if punch_final and (clip_preset == "meme" or not c.get("hook_title")):
+                        c["hook_title"] = generate_hook_title(punch_final, "Meme / Funny" if clip_preset == "meme" else c.get("category", "Highlight"))
+                    if clip_preset == "meme" and f_sc >= min_funny_score:
+                        c["category"] = "Meme / Funny"
+                    c["reason"] = format_why_this_clip(
+                        punch_final, laugh_users, s_laugh, f_sc, silence_burst=s_burst,
+                    )
+
+                    if f_sc >= min_funny_score:
+                        funny_pass.append(c)
+                    else:
+                        funny_rej.append(c)
+            finally:
+                judge.unload()
+            save_humor_cache(sess_dir, cid, h_cache)
+
+            for rj in funny_rej:
+                log(f"  [Humor Rejected @ {fmt_hms(rj['start'])}] funny_score={rj['funny_score']}/10 (< {min_funny_score:g}) — {rj['reason']}")
+
+            if clip_preset == "meme":
+                if funny_pass:
+                    accepted = funny_pass
+                else:
+                    log(f"  WARNING: No candidates reached funny_score >= {min_funny_score:g}/10 — keeping top fallback candidate(s).")
+                    funny_rej.sort(key=lambda x: (-float(x["funny_score"]), -float(x["score"])))
+                    for fb_c in funny_rej[:top]:
+                        fb_c["reason"] = fb_c["reason"] + " [below 6/10 meme threshold]"
+                    accepted = funny_rej[:top]
+            else:
+                accepted = funny_pass + funny_rej
+
+            # Write debug logs (accepted + rejected) to session dir and output dir
+            try:
+                def _dbg_row(x):
+                    return {
+                        "start": x.get("start"),
+                        "end": x.get("end"),
+                        "dur": x.get("dur"),
+                        "score": x.get("score"),
+                        "funny_score": x.get("funny_score"),
+                        "funny_type": x.get("funny_type"),
+                        "punchline": x.get("punchline"),
+                        "what_happened": x.get("what_happened"),
+                        "laughter_reactors": x.get("laughter_reactors"),
+                        "streamer_laughing": x.get("streamer_laughing"),
+                        "silence_burst": x.get("silence_burst"),
+                        "judge_engine": x.get("judge_engine"),
+                        "reason": x.get("reason"),
+                    }
+                dbg_payload = {
+                    "video_id": cid,
+                    "source": source,
+                    "preset": clip_preset,
+                    "judge_engine": judge_engine,
+                    "min_funny_score": min_funny_score,
+                    "accepted": [_dbg_row(x) for x in accepted],
+                    "rejected": [_dbg_row(x) for x in funny_rej],
+                }
+                with open(os.path.join(sess_dir, "clip_debug.json"), "w", encoding="utf-8") as df:
+                    json.dump(dbg_payload, df, indent=2, ensure_ascii=False)
+                if OUT and os.path.isdir(OUT):
+                    lines_dbg = [
+                        f"Reelvyn ARC Why-This-Clip Debug | video={cid} | preset={clip_preset} | engine={judge_engine}",
+                        "ACCEPTED:",
+                    ]
+                    for x in accepted:
+                        lines_dbg.append(f"  [{fmt_hms(x['start'])}-{fmt_hms(x['end'])} | {x['dur']:.1f}s | Score {x['score']}] {x['reason']}")
+                    if funny_rej:
+                        lines_dbg.append("REJECTED (<6/10):")
+                        for x in funny_rej:
+                            lines_dbg.append(f"  [{fmt_hms(x['start'])}-{fmt_hms(x['end'])} | {x['dur']:.1f}s | Score {x['score']}] {x['reason']}")
+                    with open(os.path.join(OUT, "clip_reasons_debug.txt"), "w", encoding="utf-8") as tf:
+                        tf.write("\n".join(lines_dbg) + "\n")
+            except Exception:
+                pass
+        elif len(accepted) < top and rejected_reserve:
             rejected_reserve.sort(key=lambda x: -float(x["score"]))
             accepted.extend(rejected_reserve[: (top - len(accepted))])
 
-        # STEP 8: ClipAnything prompt re-ranking on found & transcribed peaks
-        if prompt_str:
+        timings["humor_judge_sec"] = round(time.time() - t_hg0, 2)
+
+        # STEP 8: ClipAnything prompt re-ranking on found & judged peaks (preserves Why-This-Clip reason line)
+        if prompt_str and accepted:
             try:
+                saved_reasons = [(c.get("t"), c.get("reason", "")) for c in accepted]
+                pre_scores = [float(c.get("score", 0.0)) for c in accepted]
                 accepted = rerank_peaks_with_prompt(accepted, prompt_str, minilm=minilm, models_dir=MODELS)
+                for idx_r, c_r in enumerate(accepted):
+                    if clip_preset == "meme" and "funny" in prompt_str.lower():
+                        pm_sc = float(c_r.get("prompt_score") or 50.0)
+                        b_sc = float(c_r.get("base_score") or pre_scores[min(idx_r, len(pre_scores) - 1)])
+                        c_r["score"] = round(min(99.0, max(10.0, b_sc * 0.72 + pm_sc * 0.28)), 1)
+                    # Keep the clean Why-This-Clip summary intact
+                    best_rsn = min(saved_reasons, key=lambda sr: abs(float(sr[0] or 0.0) - float(c_r.get("t") or 0.0)))[1] if saved_reasons else ""
+                    if best_rsn:
+                        c_r["reason"] = best_rsn
             finally:
                 if minilm is not None:
                     minilm.unload()
         elif minilm is not None:
             minilm.unload()
 
+        for c in accepted:
+            c.pop("slice_segs", None)
         accepted.sort(key=lambda x: -float(x["score"]))
         shortlist = accepted[:top]
         set_stage("Contextual analysis", len(shortlist), max(1, len(shortlist)), "peaks", "contextual")
@@ -3681,7 +3893,7 @@ def job_analyze(
         S["metrics"]["analysis_sec"] = round(max(0.05, time.time() - t_an_0), 2)
         S["metrics"]["stage_timings"] = dict(timings)
         log(f"[Timing] chat+comments={timings.get('chat_comments_sec',0):.1f}s | analyze={timings.get('chat_analysis_sec',0):.1f}s | "
-            f"tx_90s={timings.get('peak_transcribe_sec',0):.1f}s | segs={timings.get('segment_fetch_sec',0):.1f}s | "
+            f"tx_90s={timings.get('peak_transcribe_sec',0):.1f}s | judge={timings.get('humor_judge_sec',0):.1f}s | segs={timings.get('segment_fetch_sec',0):.1f}s | "
             f"vision={timings.get('vision_gemini_sec',0):.1f}s | analysis_total={S['metrics']['analysis_sec']:.1f}s")
 
         if auto_make and render_cfg:
@@ -3787,6 +3999,13 @@ def pub_peaks():
             spike_mult=p.get("spike_mult", 1.0), comment_likes=p.get("comment_likes", 0),
             prompt_score=p.get("prompt_score"), origin=p.get("origin", "live_chat"),
             chat_peak_t=p.get("chat_peak_t"), chat_reactions=p.get("chat_reactions", []),
+            funny_score=round(float(p.get("funny_score", 0.0) or 0.0), 1),
+            punchline=str(p.get("punchline") or ""),
+            streamer_laughing=bool(p.get("streamer_laughing", False)),
+            laughter_reactors=int(p.get("laughter_reactors") or 0),
+            silence_burst=bool(p.get("silence_burst", False)),
+            judge_engine=str(p.get("judge_engine") or ""),
+            clip_preset=str(p.get("clip_preset") or "meme"),
         )
         for p in S["peaks"]
     ]
@@ -3898,6 +4117,17 @@ def _parse_chat_and_cam_opts(d: dict, fallback_chat: dict | None = None, fallbac
     return {"enabled": chat_enabled, "pre_peak_window_sec": win_sec, "sensitivity": sens}, multi_cam_auto
 
 
+def _parse_humor_opts(d: dict, fallback_humor: dict | None = None) -> dict:
+    cfg_all = CFG_STORE.load() if CFG_STORE else copy.deepcopy(DEFAULT_SETTINGS)
+    h_def = dict(fallback_humor or cfg_all.get("humor") or DEFAULT_SETTINGS["humor"])
+    preset = str(d.get("clip_preset", h_def.get("clip_preset", "meme")) or "meme").strip().lower()
+    if preset not in ("meme", "highlights", "clutch"):
+        raise ValueError("Clip style preset must be meme, highlights, or clutch.")
+    llm_on = bool(d.get("llm_judge_enabled", h_def.get("llm_judge_enabled", True)))
+    min_f = num(d.get("min_funny_score", h_def.get("min_funny_score", 6)), "Minimum funny score", 0, 10)
+    return {"clip_preset": preset, "llm_judge_enabled": llm_on, "min_funny_score": min_f}
+
+
 def parse_make(d):
     cams_in = d.get("cams")
     cam_single = d.get("cam")
@@ -3964,6 +4194,7 @@ def api_analyze():
         resume_flag = bool(d.get("resume", False))
         clip_prompt = str(d.get("prompt") or "").strip()[:200]
         chat_cfg, multi_cam_auto = _parse_chat_and_cam_opts(d)
+        humor_cfg = _parse_humor_opts(d)
         rcfg = _parse_render_cfg(d) if auto_make else None
     except ValueError as e:
         return jerr(str(e), 400)
@@ -3995,12 +4226,12 @@ def api_analyze():
         clear_temp_outputs_for_new_session()
     S["last_cfg"] = dict(
         source=src, top=top, ln=ln, ms=ms, model=w_model, auto_make=auto_make, rcfg=rcfg,
-        chat_cfg=chat_cfg, multi_cam_auto=multi_cam_auto, clip_prompt=clip_prompt,
+        chat_cfg=chat_cfg, multi_cam_auto=multi_cam_auto, clip_prompt=clip_prompt, humor_cfg=humor_cfg,
     )
     threading.Thread(
         target=job_analyze,
         args=(src, top, ln, ms, w_model, b_idx, auto_make, rcfg, resume_flag, job),
-        kwargs={"chat_cfg": chat_cfg, "multi_cam_auto": multi_cam_auto, "clip_prompt": clip_prompt},
+        kwargs={"chat_cfg": chat_cfg, "multi_cam_auto": multi_cam_auto, "clip_prompt": clip_prompt, "humor_cfg": humor_cfg},
         daemon=True,
     ).start()
     return jsonify(ok=True, job=job)
@@ -4155,6 +4386,7 @@ def api_deep_search():
                         b_start=0.0, b_end=meta["duration"], target_len=ln,
                         sess_dir=sess_dir, cid=cid, whisper_model=w_id,
                         wm=wm, tx_lang=tx_lang, minilm=minilm, audio_url_cache=audio_cache,
+                        preset=(CFG_STORE.load()["humor"].get("clip_preset", "meme") if CFG_STORE else "meme"),
                     )
                     if passed:
                         new_cands.append(_to_pub_peak_entry(cand_item, 1))
@@ -4213,6 +4445,7 @@ def api_approve_next():
         chat_cfg, multi_cam_auto = _parse_chat_and_cam_opts(
             d, fallback_chat=cfg.get("chat_cfg"), fallback_multi=cfg.get("multi_cam_auto")
         )
+        humor_cfg = _parse_humor_opts(d, fallback_humor=cfg.get("humor_cfg"))
         rcfg = _parse_render_cfg(d) if auto_make else cfg.get("rcfg")
     except ValueError as e:
         return jerr(str(e), 400)
@@ -4229,12 +4462,12 @@ def api_approve_next():
         )
     S["last_cfg"] = dict(
         source=src, top=top, ln=ln, ms=ms, model=w_model, auto_make=auto_make, rcfg=rcfg,
-        chat_cfg=chat_cfg, multi_cam_auto=multi_cam_auto,
+        chat_cfg=chat_cfg, multi_cam_auto=multi_cam_auto, humor_cfg=humor_cfg,
     )
     threading.Thread(
         target=job_analyze,
         args=(src, top, ln, ms, w_model, nxt, auto_make, rcfg, True, job),
-        kwargs={"chat_cfg": chat_cfg, "multi_cam_auto": multi_cam_auto},
+        kwargs={"chat_cfg": chat_cfg, "multi_cam_auto": multi_cam_auto, "humor_cfg": humor_cfg},
         daemon=True,
     ).start()
     return jsonify(ok=True, job=job, batch_num=nxt)
@@ -4258,6 +4491,7 @@ def api_resume():
         w_model = d.get("model", "tiny.en")
         auto_make = bool(d.get("auto_make", True))
         chat_cfg, multi_cam_auto = _parse_chat_and_cam_opts(d)
+        humor_cfg = _parse_humor_opts(d)
         rcfg = _parse_render_cfg(d) if auto_make else None
     except ValueError as e:
         return jerr(str(e), 400)
@@ -4278,12 +4512,12 @@ def api_resume():
     _clear_preview_files()
     S["last_cfg"] = dict(
         source=src, top=top, ln=ln, ms=ms, model=w_model, auto_make=auto_make, rcfg=rcfg,
-        chat_cfg=chat_cfg, multi_cam_auto=multi_cam_auto,
+        chat_cfg=chat_cfg, multi_cam_auto=multi_cam_auto, humor_cfg=humor_cfg,
     )
     threading.Thread(
         target=job_analyze,
         args=(src, top, ln, ms, w_model, b_idx, auto_make, rcfg, True, job),
-        kwargs={"chat_cfg": chat_cfg, "multi_cam_auto": multi_cam_auto},
+        kwargs={"chat_cfg": chat_cfg, "multi_cam_auto": multi_cam_auto, "humor_cfg": humor_cfg},
         daemon=True,
     ).start()
     return jsonify(ok=True, job=job, batch_num=b_idx)
@@ -4476,6 +4710,28 @@ def api_settings_chat():
             patch["sensitivity"] = d["sensitivity"]
         cfg = CFG_STORE.update_section("chat", patch)["chat"]
         return jsonify(ok=True, chat=cfg)
+    except ValueError as e:
+        return jerr(str(e), 400)
+
+
+@app.route("/api/settings/humor", methods=["GET", "POST"])
+def api_settings_humor():
+    if request.method == "GET":
+        return jsonify(humor=CFG_STORE.load()["humor"])
+    try:
+        d = body()
+        patch = {}
+        if "clip_preset" in d:
+            pr = str(d["clip_preset"] or "").strip().lower()
+            if pr not in ("meme", "highlights", "clutch"):
+                raise ValueError("Clip style preset must be meme, highlights, or clutch.")
+            patch["clip_preset"] = pr
+        if "llm_judge_enabled" in d:
+            patch["llm_judge_enabled"] = bool(d["llm_judge_enabled"])
+        if "min_funny_score" in d:
+            patch["min_funny_score"] = num(d["min_funny_score"], "Minimum funny score", 0, 10)
+        cfg = CFG_STORE.update_section("humor", patch)["humor"]
+        return jsonify(ok=True, humor=cfg)
     except ValueError as e:
         return jerr(str(e), 400)
 
@@ -5191,6 +5447,11 @@ def api_outputs():
                 "flow_score": cm.get("flow_score"),
                 "value_score": cm.get("value_score"),
                 "energy_score": cm.get("energy_score"),
+                "funny_score": cm.get("funny_score"),
+                "punchline": str(cm.get("punchline") or ""),
+                "streamer_laughing": bool(cm.get("streamer_laughing", False)),
+                "laughter_reactors": cm.get("laughter_reactors"),
+                "silence_burst": bool(cm.get("silence_burst", False)),
             })
     last_dir = ""
     try:
@@ -8893,7 +9154,7 @@ span.hist-url { color: var(--sub); }
 
           <div class="prompt-row">
             <span class="prompt-tag">AI Prompt</span>
-            <input type="text" id="clipPrompt" placeholder="Optional prompt: funniest fail, biggest win, rage moment, clutch play...">
+            <input type="text" id="clipPrompt" value="funny meme moment" placeholder="Prompt: funny meme moment, funniest fail, rage moment, clutch play...">
             <button type="button" class="btn btn-ghost btn-sm" id="bRerank" onclick="rerankPrompt()" hidden>Re-rank Peaks</button>
             <button type="button" class="btn btn-ghost btn-sm" id="bDeepSearch" onclick="runDeepSearch()" hidden title="Lazily transcribes extra candidate 90s slices (~2-5 extra min)">Deep Search…</button>
           </div>
@@ -8926,10 +9187,10 @@ span.hist-url { color: var(--sub); }
 
             <span class="ctrl-divider"></span>
 
-            <div class="seg-ctrl">
+            <div class="seg-ctrl" title="Maximum clip length (auto-trimmed 12-35s around setup, punchline &amp; reaction in Meme / Funny mode)">
               <label class="seg-lbl-wrap" for="clipLen">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
-                Select Time
+                Select Time <small class="mut" style="font-size:10.5px;margin-left:2px">(Max)</small>
               </label>
               <select id="clipLen" class="compact-sel">
                 <option value="15">15 sec</option>
@@ -9193,6 +9454,22 @@ span.hist-url { color: var(--sub); }
                   </select>
                 </label>
                 <label class="ctrl" id="batchIdxWrap" style="display:none"><span>Batch # (15h+ only)</span><input type="number" id="batchIdx" value="1" min="1" max="20" step="1"></label>
+              </div>
+              <div class="cust-box" style="margin-top:12px">
+                <span class="cust-lbl">Clip Style Preset &amp; Local Humor Judge (CPU-Only)</span>
+                <div class="row" style="margin-top:0;align-items:center;gap:14px;flex-wrap:wrap">
+                  <label class="ctrl" style="min-width:210px"><span>Clip Style Preset</span>
+                    <select id="clipPreset" onchange="saveHumorSettings()">
+                      <option value="meme" selected>Meme / Funny (Default)</option>
+                      <option value="highlights">Highlights</option>
+                      <option value="clutch">Clutch / Wins</option>
+                    </select>
+                  </label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;align-self:end;padding-bottom:6px">
+                    <input type="checkbox" id="llmJudgeEnabled" checked onchange="saveHumorSettings()">
+                    Enable Local "Is It Funny" LLM Judge (Qwen2.5-1.5B Q4 · Auto MiniLM Fallback)
+                  </label>
+                </div>
               </div>
               <div class="cust-box" style="margin-top:12px">
                 <span class="cust-lbl">YouTube Live Chat-Based Peak Detection (Livestream VODs)</span>
@@ -10124,8 +10401,27 @@ async function loadSavedSettings() {
   } catch (e) {}
   await loadAiSettings();
   await loadChatSettings();
+  await loadHumorSettings();
   await loadGdriveStatus();
   await loadUpdateStatus();
+}
+
+async function loadHumorSettings() {
+  try {
+    const r = await (await fetch('/api/settings/humor')).json();
+    const hu = r.humor || {};
+    if ($('clipPreset')) $('clipPreset').value = hu.clip_preset || 'meme';
+    if ($('llmJudgeEnabled')) $('llmJudgeEnabled').checked = hu.llm_judge_enabled !== false;
+  } catch (e) {}
+}
+
+async function saveHumorSettings() {
+  try {
+    await J('/api/settings/humor', {
+      clip_preset: $('clipPreset') ? $('clipPreset').value : 'meme',
+      llm_judge_enabled: $('llmJudgeEnabled') ? $('llmJudgeEnabled').checked : true
+    });
+  } catch (e) {}
 }
 
 async function loadChatSettings() {
@@ -10501,6 +10797,8 @@ async function analyze(resumeFlag) {
       min_score: minScore, model: $('wm').value, auto_make: $('autoMake').checked,
       resume: !!resumeFlag, use_cam: $('useCam').checked, captions: cs !== 'off',
       prompt: $('clipPrompt') ? $('clipPrompt').value.trim() : '',
+      clip_preset: $('clipPreset') ? $('clipPreset').value : 'meme',
+      llm_judge_enabled: $('llmJudgeEnabled') ? $('llmJudgeEnabled').checked : true,
       credit: $('credit').value, logo_pos: bcfg.branding_mode === 'none' ? 'off' : bcfg.logo_pos,
       logo_w: bcfg.logo_w, branding: bcfg, opts: commonOpts()
     }, chatReqOpts()));
@@ -11185,6 +11483,10 @@ function renderClipCards(items) {
     const scorePill = hasScore
       ? `<span class="pk-score-badge${_scoreTierClass(scVal)}">Score ${scVal.toFixed(1).replace(/\.0$/, '')}</span>`
       : `<span class="pk-score-badge lo">Short #${idx + 1}</span>`;
+    const funnyVal = Number(it.funny_score || 0);
+    const funnyPill = funnyVal > 0
+      ? `<span class="pk-score-badge${funnyVal >= 7.5 ? '' : (funnyVal >= 6 ? ' mid' : ' lo')}">Funny ${funnyVal.toFixed(1).replace(/\.0$/, '')}/10</span>`
+      : '';
     const durPill = (it.dur != null && Number(it.dur) > 0)
       ? `<span class="pk-dur-pill">${Math.round(Number(it.dur))}s</span>`
       : '';
@@ -11203,7 +11505,7 @@ function renderClipCards(items) {
         `<div>` +
           `<div class="clip-head-row">` +
             `<div class="clip-rank-title"><span class="clip-rank-pill">#${idx + 1}</span><div class="clip-hook-title" title="${safeName}">${prettyTitle}</div></div>` +
-            `<div class="pk-badges">${durPill}${scorePill}</div>` +
+            `<div class="pk-badges">${durPill}${funnyPill}${scorePill}</div>` +
           `</div>` +
           rsnHtml +
           qHtml +
@@ -11690,14 +11992,17 @@ async function poll() {
     $('peaks').innerHTML = s.peaks.map((p, idx) => {
       const scVal = Number(p.score || 0);
       const scCls = scVal >= 85 ? '' : (scVal >= 65 ? ' mid' : ' lo');
-      const reactMeta = p.distinct_reactors > 0 ? ` · ${p.distinct_reactors} reactors` : '';
+      const fVal = Number(p.funny_score || 0);
+      const fBadge = fVal > 0 ? `<span class="pk-score-badge${fVal >= 7.5 ? '' : (fVal >= 6 ? ' mid' : ' lo')}">Funny ${fVal.toFixed(1).replace(/\.0$/, '')}/10</span>` : '';
+      const reactMeta = (p.laughter_reactors || p.distinct_reactors) > 0 ? ` · ${p.laughter_reactors || p.distinct_reactors} laughers` : '';
+      const laughAudio = p.streamer_laughing ? ` · streamer laughing` : '';
       const spikeMeta = p.spike_mult > 1.1 ? ` · ${p.spike_mult}x spike` : (p.z_score ? ` · z=${p.z_score}` : '');
       const cmtMeta = p.comment_likes > 0 ? ` · 👍 ${p.comment_likes} likes` : '';
       return `<div class="pk-card${idx === 0 ? ' is-selected' : ''}" onclick="selectPeakCard(this, event)">` +
       `<input type="checkbox" class="pk" value="${p.i}" checked onchange="updateSelCount()" onclick="event.stopPropagation()">` +
-      `<span class="pk-info"><span class="pk-top"><span class="pk-time">#${p.i} · ${p.hook_title ? escHtml(p.hook_title) : (fm(p.start) + '–' + fm(p.end))}</span><span class="pk-badges"><span class="pk-dur-pill">${fm(p.start)}–${fm(p.end)} (${p.dur}s)</span><span class="pk-score-badge${scCls}">Score ${p.score}</span></span></span>` +
+      `<span class="pk-info"><span class="pk-top"><span class="pk-time">#${p.i} · ${p.hook_title ? escHtml(p.hook_title) : (fm(p.start) + '–' + fm(p.end))}</span><span class="pk-badges"><span class="pk-dur-pill">${fm(p.start)}–${fm(p.end)} (${p.dur}s)</span>${fBadge}<span class="pk-score-badge${scCls}">Score ${p.score}</span></span></span>` +
       `<span class="pk-cat">${p.category}` + (p.reason ? ` · ${escHtml(p.reason)}` : '') + `</span>` +
-      `<span class="pk-sc">Hook ${p.hook_score} · Flow ${p.flow_score} · Meaning ${p.value_score}${reactMeta}${spikeMeta}${cmtMeta}</span>` +
+      `<span class="pk-sc">Hook ${p.hook_score} · Flow ${p.flow_score} · Meaning ${p.value_score}${reactMeta}${laughAudio}${spikeMeta}${cmtMeta}</span>` +
       (p.chat_reactions && p.chat_reactions.length ? `<span class="pk-sc">` + p.chat_reactions.map(rx => `<span class="chat-rx-tag">${escHtml(rx)}</span>`).join(' ') + `</span>` : '') +
       (p.snippet ? `<span class="pk-snip">"${p.snippet.replace(/</g,'&lt;')}"</span>` : '') +
       `</span></div>`;
