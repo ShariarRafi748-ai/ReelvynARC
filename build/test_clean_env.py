@@ -1,4 +1,4 @@
-"""Forensic clean-Windows-PC simulation test for Reelvyn ARC v1.0.0 Installer.
+"""Forensic clean-Windows-PC simulation test for Reelvyn ARC v1.1.0 Installer.
 
 Verifies that a target user PC with NO Python, NO .venv, NO WinGet FFmpeg,
 NO D:\\ReelvynARC cache, stripped OS-only PATH, fresh empty user profile, and
@@ -23,7 +23,7 @@ import zipfile
 import psutil
 
 RELEASE = r"D:\ReelvynARC\release"
-INSTALLER = os.path.join(RELEASE, "ReelvynARC-Setup-1.0.0-win64.exe")
+INSTALLER = os.path.join(RELEASE, "ReelvynARC-Setup-1.1.0-win64.exe")
 
 CLEAN_ROOT = os.path.join(tempfile.gettempdir(), "ReelvynCleanPC")
 APP_DIR = os.path.join(CLEAN_ROOT, "App")

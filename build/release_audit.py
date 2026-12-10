@@ -1,4 +1,4 @@
-"""Final Release-Readiness Audit for Reelvyn ARC v1.0.0 (Installed + Portable + Live YouTube E2E)."""
+"""Final Release-Readiness Audit for Reelvyn ARC v1.1.0 (Installed + Portable + Live YouTube E2E)."""
 from __future__ import annotations
 
 import ctypes
@@ -19,8 +19,8 @@ import zipfile
 import psutil
 
 RELEASE_DIR = r"D:\ReelvynARC\release"
-INSTALLER_EXE = os.path.join(RELEASE_DIR, "ReelvynARC-Setup-1.0.0-win64.exe")
-PORTABLE_ZIP = os.path.join(RELEASE_DIR, "ReelvynARC-1.0.0-Portable-win64.zip")
+INSTALLER_EXE = os.path.join(RELEASE_DIR, "ReelvynARC-Setup-1.1.0-win64.exe")
+PORTABLE_ZIP = os.path.join(RELEASE_DIR, "ReelvynARC-1.1.0-Portable-win64.zip")
 
 LOCAL_APP = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
 ROAMING_APP = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
@@ -243,7 +243,7 @@ def main() -> int:
         and all(os.path.isfile(x) for x in (inst_exe, inst_ffmpeg, inst_ffprobe, inst_ico, inst_uninst, start_lnk))
         and bool(desk_lnk)
         and pe.get("CompanyName") == "Reelvyn ARC"
-        and str(pe.get("FileVersion", "")).startswith("1.0.0")
+        and str(pe.get("FileVersion", "")).startswith("1.1.0")
     )
     record(
         "Installed App",

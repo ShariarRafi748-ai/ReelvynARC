@@ -246,12 +246,21 @@ def analyze_candidates_gemini(
                     "type": "object",
                     "properties": {
                         "idx": {"type": "integer"},
+                        "hook_title": {"type": "string"},
+                        "hook_score": {"type": "number"},
+                        "flow_score": {"type": "number"},
+                        "value_score": {"type": "number"},
+                        "coherence_score": {"type": "number"},
                         "entertainment_score": {"type": "number"},
                         "setup_payoff": {"type": "number"},
                         "category": {"type": "string"},
                         "reason": {"type": "string"},
                     },
-                    "required": ["idx", "entertainment_score", "category", "reason"],
+                    "required": [
+                        "idx", "hook_title", "hook_score", "flow_score",
+                        "value_score", "coherence_score", "entertainment_score",
+                        "category", "reason",
+                    ],
                 },
             }
         },
@@ -264,16 +273,20 @@ def analyze_candidates_gemini(
             progress_cb(chunk_no + 1, total_chunks)
 
         lines = [
-            "You are a master short-form video editor and storyteller creating genuinely enjoyable YouTube Shorts / Reels.",
-            "Evaluate each numbered candidate clip below across comedy, reactions, podcasts, commentary, storytelling, education, or gaming.",
-            "Reward clips that are SELF-CONTAINED and MEANINGFUL: a strong opening hook, clear setup, complete story/joke/insight/reaction payoff, and natural beginning-to-end flow.",
-            "HEAVILY PENALIZE (score <= 8) random out-of-context cuts, mid-sentence fragments, boring filler chatter, intros/outros ('welcome back', 'subscribe'), or pure loud noise with no story.",
-            "Score entertainment_score strictly on 0..40 (35-40 = unforgettable complete viral clip, 24-34 = genuinely enjoyable meaningful clip, 0-10 = random/incomplete filler), setup_payoff on 0..10.",
+            "You are an Opus Clip-caliber short-form video curator turning long videos into high-retention YouTube Shorts / Reels.",
+            "Evaluate each numbered candidate across four Opus Clip pillars (0..25 each):",
+            "1) hook_score (0..25): Do the FIRST 1-3 SECONDS immediately stop a scroller with intrigue, tension, comedy, or a bold premise?",
+            "2) flow_score (0..25): Smooth, complete beginning-to-end pacing without abrupt dead air or mid-thought cuts.",
+            "3) value_score (0..25): Genuine humor, surprise, emotional resonance, insight, or thrilling payoff worth rewatching.",
+            "4) coherence_score (0..25): Completely SELF-CONTAINED and MEANINGFUL to a first-time viewer with ZERO prior context.",
+            "Also provide hook_title (punchy 3-8 word viral headline capturing the hook), entertainment_score (0..40 overall), setup_payoff (0..10), category, and reason (concise 1-sentence breakdown).",
+            "RUTHLESSLY PENALIZE fragmented/out-of-context movie cuts, unrelated scene jumps, mid-sentence fragments, boring filler chatter, or loud noise without narrative meaning: give them coherence_score <= 5, entertainment_score <= 8, setup_payoff <= 2.",
             "Respond strictly in JSON matching the schema. Keep timestamps and clip idx unchanged.",
             "",
         ]
         input_items = []
         hasher = hashlib.sha1()
+        hasher.update(b"v2_opus_hook")
         hasher.update(model.encode("utf-8"))
         hasher.update(f"vid:{video_id}".encode("utf-8"))
 
@@ -318,7 +331,7 @@ def analyze_candidates_gemini(
                 "model": model,
                 "input": input_items,
                 "store": False,
-                "generation_config": {"temperature": 0.2, "max_output_tokens": 900},
+                "generation_config": {"temperature": 0.2, "max_output_tokens": 1100},
                 "response_format": {
                     "type": "text",
                     "mime_type": "application/json",
@@ -355,11 +368,21 @@ def analyze_candidates_gemini(
                 cid = int(item["idx"])
                 sc = max(0.0, min(40.0, float(item.get("entertainment_score", 0.0))))
                 sp = max(0.0, min(10.0, float(item.get("setup_payoff", 5.0))))
+                hk = max(0.0, min(25.0, float(item.get("hook_score", sc * 0.625))))
+                fl = max(0.0, min(25.0, float(item.get("flow_score", sc * 0.625))))
+                vl = max(0.0, min(25.0, float(item.get("value_score", sc * 0.625))))
+                ch = max(0.0, min(25.0, float(item.get("coherence_score", sc * 0.625))))
+                ht = str(item.get("hook_title", "") or "").strip()[:72]
                 cat = str(item.get("category", "") or "").strip()[:32]
-                rsn = str(item.get("reason", "") or "").strip()[:140]
+                rsn = str(item.get("reason", "") or "").strip()[:160]
                 scores[cid] = {
                     "gemini_score": round(sc, 2),
                     "setup_payoff": round(sp, 2),
+                    "hook_score": round(hk, 2),
+                    "flow_score": round(fl, 2),
+                    "value_score": round(vl, 2),
+                    "coherence_score": round(ch, 2),
+                    "hook_title": ht,
                     "category": cat,
                     "reason": rsn,
                 }

@@ -35,6 +35,7 @@ hiddenimports = [
     "gdrive_client",
     "gemini_client",
     "reelvyn_arc",
+    "updater",
     "clr",
     "pythonnet",
 ]

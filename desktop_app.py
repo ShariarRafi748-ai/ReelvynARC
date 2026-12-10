@@ -1,4 +1,4 @@
-"""Reelvyn ARC v1.0.0 — Native Windows Desktop Launcher (PyWebView + Edge WebView2).
+"""Reelvyn ARC v1.1.0 — Native Windows Desktop Launcher (PyWebView + Edge WebView2).
 
 Hosts the local Flask backend inside a single native Windows window with:
 - Fast subprocess dispatch (`--run-ytdlp`) for frozen EXE without spawning duplicate windows
@@ -22,6 +22,14 @@ import threading
 import time
 import webbrowser
 
+for _st_name in ("stdout", "stderr"):
+    _st = getattr(sys, _st_name, None)
+    if _st is not None and hasattr(_st, "reconfigure"):
+        try:
+            _st.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 
 def _handle_frozen_ytdlp_subprocess() -> None:
     if len(sys.argv) >= 2 and sys.argv[1] == "--run-ytdlp":
@@ -32,7 +40,11 @@ def _handle_frozen_ytdlp_subprocess() -> None:
         except SystemExit as exc:
             code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
         except Exception as exc:
-            sys.stderr.write(f"yt-dlp error: {exc}\n")
+            if sys.stderr is not None:
+                try:
+                    sys.stderr.write(f"yt-dlp error: {exc}\n")
+                except Exception:
+                    pass
             code = 1
         sys.exit(code)
 
@@ -49,7 +61,7 @@ import reelvyn_arc as arc
 
 IS_WIN = os.name == "nt"
 MUTEX_NAME = "Local\\ReelvynARC_Desktop_SingleInstance"
-APP_USER_MODEL_ID = "ReelvynARC.Desktop.1.0.0"
+APP_USER_MODEL_ID = "ReelvynARC.Desktop.1.1.0"
 WINDOW_TITLE = "Reelvyn ARC"
 DEFAULT_WINDOW_WIDTH = 1280
 DEFAULT_WINDOW_HEIGHT = 800
@@ -105,7 +117,7 @@ def _is_webview2_installed() -> bool:
 def _run_browser_fallback(args, runtime_json: str, mutex_handle) -> None:
     msg = (
         "Microsoft Edge WebView2 Runtime is not installed on this PC.\n\n"
-        "Run the Reelvyn ARC Installer (ReelvynARC-Setup-1.0.0-win64.exe) to install WebView2 automatically, "
+        "Run the Reelvyn ARC Installer (ReelvynARC-Setup-1.1.0-win64.exe) to install WebView2 automatically, "
         "or click Yes to open Reelvyn ARC in your default browser for this session."
     )
     ans = ctypes.windll.user32.MessageBoxW(None, msg, WINDOW_TITLE, 0x04 | 0x40)  # MB_YESNO | MB_ICONINFORMATION
@@ -538,17 +550,124 @@ def _capture_normal_bounds(window, allow_restore_bounds: bool = False) -> dict |
     return None
 
 
-def _focus_existing_window() -> None:
+def _focus_existing_window() -> bool:
     if not IS_WIN:
-        return
+        return False
     try:
         user32 = ctypes.windll.user32
         hwnd = user32.FindWindowW(None, WINDOW_TITLE)
         if hwnd:
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
             user32.SetForegroundWindow(hwnd)
+            return True
     except Exception:
         pass
+    return False
+
+
+def _pid_has_visible_window(pid: int) -> bool:
+    if not IS_WIN or pid <= 0:
+        return False
+    found = False
+    try:
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+
+        def _cb(hwnd, _lp):
+            nonlocal found
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            proc_id = ctypes.wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+            if int(proc_id.value) == pid:
+                found = True
+                return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    return found
+
+
+def _pid_alive(pid: int) -> bool:
+    if not IS_WIN or pid <= 0:
+        return False
+    try:
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.wintypes.DWORD(0)
+            if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return int(code.value) == 259  # STILL_ACTIVE
+            return True
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def _kill_pid(pid: int) -> bool:
+    if not IS_WIN or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x0001 | 0x100000, False, int(pid))  # TERMINATE | SYNCHRONIZE
+        if h:
+            try:
+                ok = bool(k32.TerminateProcess(h, 1))
+                if ok:
+                    k32.WaitForSingleObject(h, 2000)
+                return ok
+            finally:
+                k32.CloseHandle(h)
+    except Exception:
+        pass
+    return False
+
+
+def _try_reclaim_orphan_instance(runtime_json: str) -> bool:
+    """Wait briefly for a starting instance; if mutex is held by a ghost headless PID
+    with no visible window (e.g. background preview lock), terminate it so app opens."""
+    for _ in range(3):
+        if _focus_existing_window():
+            return False
+        time.sleep(0.5)
+    if _focus_existing_window():
+        return False
+    killed_any = False
+    try:
+        if runtime_json and os.path.isfile(runtime_json):
+            with open(runtime_json, "r", encoding="utf-8") as rf:
+                rt = json.load(rf)
+            pid = int((rt or {}).get("pid") or 0)
+            if pid > 0 and pid != os.getpid() and _pid_alive(pid) and not _pid_has_visible_window(pid):
+                killed_any = _kill_pid(pid)
+    except Exception:
+        pass
+    if not killed_any and IS_WIN:
+        try:
+            import subprocess
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-Process -Name 'ReelvynARC' -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.Id),$($_.MainWindowHandle)\" }"],
+                text=True, timeout=4,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            for line in out.splitlines():
+                parts = line.strip().split(",")
+                if len(parts) == 2 and parts[0].isdigit():
+                    pid, hwnd_v = int(parts[0]), int(parts[1]) if parts[1].lstrip("-").isdigit() else 0
+                    if pid != os.getpid() and hwnd_v == 0 and not _pid_has_visible_window(pid):
+                        if _kill_pid(pid):
+                            killed_any = True
+        except Exception:
+            pass
+    if killed_any:
+        time.sleep(0.35)
+    return killed_any
 
 
 def _resolve_ico_path() -> str:
@@ -741,7 +860,7 @@ def _remove_file_quiet(path: str) -> None:
         pass
 
 
-def main() -> None:
+def _run_desktop_app() -> None:
     ap = argparse.ArgumentParser(description="Reelvyn ARC Windows Desktop Application")
     ap.add_argument("--out", default="")
     ap.add_argument("--port", type=int, default=0, help="0 = auto-select free localhost port")
@@ -752,17 +871,30 @@ def main() -> None:
 
     _set_app_user_model_id()
     _enable_dpi_awareness()
-    mutex_handle, already_running = _acquire_single_instance_mutex(allow_multi=args.allow_multi)
-    if already_running:
-        _focus_existing_window()
-        sys.exit(0)
-
-    # Prepare paths early so WebView2 profile/cache always resides in writable user/portable cache dir
     arc.ensure_bundled_ffmpeg_on_path()
     arc.setup_dirs(args.out)
+    runtime_json = os.path.join(arc.LOGS, "desktop_runtime.json")
+
+    mutex_handle, already_running = _acquire_single_instance_mutex(allow_multi=args.allow_multi)
+    if already_running:
+        if _try_reclaim_orphan_instance(runtime_json):
+            if IS_WIN and mutex_handle:
+                try:
+                    ctypes.windll.kernel32.CloseHandle(mutex_handle)
+                except Exception:
+                    pass
+            mutex_handle, already_running = _acquire_single_instance_mutex(allow_multi=args.allow_multi)
+        if already_running:
+            _focus_existing_window()
+            if IS_WIN and mutex_handle:
+                try:
+                    ctypes.windll.kernel32.CloseHandle(mutex_handle)
+                except Exception:
+                    pass
+            sys.exit(0)
+
     wv_profile = os.path.join(arc.CACHE, "webview2")
     os.makedirs(wv_profile, exist_ok=True)
-    runtime_json = os.path.join(arc.LOGS, "desktop_runtime.json")
 
     if not _is_webview2_installed():
         _run_browser_fallback(args, runtime_json, mutex_handle)
@@ -992,6 +1124,34 @@ def main() -> None:
                 pass
         # Guard against lingering non-daemon threads in C libraries keeping process alive after UI closes
         threading.Timer(2.0, lambda: os._exit(0)).start()
+
+
+def main() -> None:
+    try:
+        _run_desktop_app()
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        import traceback
+        tb = traceback.format_exc()
+        try:
+            log_dir = arc.LOGS or os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ReelvynARC", "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            with open(os.path.join(log_dir, "desktop_crash.log"), "a", encoding="utf-8") as cf:
+                cf.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Fatal startup error:\n{tb}\n")
+        except Exception:
+            pass
+        if IS_WIN:
+            try:
+                ctypes.windll.user32.MessageBoxW(
+                    None,
+                    f"Reelvyn ARC could not start:\n{exc}\n\nDetails saved to logs\\desktop_crash.log.",
+                    WINDOW_TITLE,
+                    0x10,
+                )
+            except Exception:
+                pass
+        sys.exit(1)
 
 
 if __name__ == "__main__":
