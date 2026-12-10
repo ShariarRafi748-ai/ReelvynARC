@@ -90,6 +90,13 @@ See [BUILD_DESKTOP.md](BUILD_DESKTOP.md) and [SYSTEM_REQUIREMENTS.md](SYSTEM_REQ
 
 ---
 
+## FAQ: Windows SmartScreen & Antivirus
+
+- **Windows SmartScreen ("Windows protected your PC" / "Unknown publisher"):** Reelvyn ARC is a free, open-source app and is not signed with a paid code-signing certificate. Click **More info → Run anyway** to install, and verify the file checksum against `SHA256SUMS.txt` on the Releases page.
+- **Antivirus false positives:** Some antivirus engines occasionally flag unsigned PyInstaller executables. You can verify the `SHA256` hash against the release checksums or inspect and build the entire app from source above.
+
+---
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

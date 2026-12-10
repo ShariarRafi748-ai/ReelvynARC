@@ -34,6 +34,7 @@ hiddenimports = [
     "config_store",
     "gdrive_client",
     "gemini_client",
+    "local_humor_judge",
     "reelvyn_arc",
     "updater",
     "clr",

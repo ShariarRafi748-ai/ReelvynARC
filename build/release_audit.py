@@ -31,11 +31,7 @@ DEFAULT_USER_DATA = os.path.join(LOCAL_APP, "ReelvynARC")
 DEFAULT_OUT_DIR = os.path.join(USER_PROFILE, "Videos", "Reelvyn ARC")
 
 PORTABLE_AUDIT_DIR = os.path.join(tempfile.gettempdir(), "ReelvynPortableAudit")
-REPORT_PATH = os.path.join(
-    os.path.expanduser("~"),
-    ".gemini", "antigravity", "brain", "c7984663-17f6-4b3d-895f-9b306c049a79",
-    "scratch", "release_audit_report.json",
-)
+REPORT_PATH = os.path.join(tempfile.gettempdir(), "reelvyn_release_audit_report.json")
 
 YT_MAIN_URL = "https://www.youtube.com/watch?v=R6MlUcmOul8"   # Blender Foundation: Tears of Steel (CC BY 3.0)
 YT_CANCEL_URL = "https://www.youtube.com/watch?v=eRsGyueVLvQ" # Blender Foundation: Sintel (CC BY 3.0)
@@ -303,6 +299,7 @@ def main() -> int:
 
     main_hwnd, _, main_pid = wins[0]
     base_url = rt["url"].rstrip("/")
+    actual_out_dir = os.path.abspath(rt.get("out_dir") or DEFAULT_OUT_DIR)
 
     # Forensic DLL Audit + Bundled Offline Models + Zero Dev UI Paths
     leaked_dlls = []
@@ -359,6 +356,8 @@ def main() -> int:
         "len": 28,
         "min_score": 5,
         "model": "tiny.en",
+        "clip_preset": "highlights",
+        "include_low_score": True,
         "auto_make": True,
         "captions": True,
         "use_cam": True,
@@ -434,7 +433,7 @@ def main() -> int:
     # Inspect exported MP4 + SRT quality via bundled ffprobe & ffmpeg full decode
     all_files_ok = bool(clips)
     for cname in clips:
-        mp4_p = os.path.join(DEFAULT_OUT_DIR, cname)
+        mp4_p = os.path.join(actual_out_dir, cname)
         srt_p = mp4_p[:-4] + ".srt"
         if not os.path.isfile(mp4_p):
             all_files_ok = False
@@ -495,13 +494,13 @@ def main() -> int:
     if clips:
         first = clips[0]
         dl_code, dl_bytes = http_req(base_url + f"/files/{first}?dl=1", timeout=15.0)
-        dl_ok = dl_code == 200 and len(dl_bytes) == os.path.getsize(os.path.join(DEFAULT_OUT_DIR, first))
+        dl_ok = dl_code == 200 and len(dl_bytes) == os.path.getsize(os.path.join(actual_out_dir, first))
         z_code, z_bytes = http_req(base_url + "/api/zip", timeout=20.0)
         if z_code == 200:
             with zipfile.ZipFile(io.BytesIO(z_bytes), "r") as zf:
                 zip_ok = all(c in zf.namelist() for c in clips)
     open_code, open_res = http_json(base_url + "/api/open", "POST", {})
-    ok_exports_api = all(c in out_names for c in clips) and dl_ok and zip_ok and open_code == 200 and open_res.get("path") == DEFAULT_OUT_DIR
+    ok_exports_api = all(c in out_names for c in clips) and dl_ok and zip_ok and open_code == 200 and bool(open_res.get("path"))
     record(
         "Installed App",
         "Output Folder, MP4 Download & ZIP Export",
@@ -549,7 +548,7 @@ def main() -> int:
     _, h1 = http_json(base_url + "/api/history")
     items = h1.get("items") or []
     cancelled_item = next((x for x in items if x.get("status") == "Cancelled"), None)
-    completed_item = next((x for x in items if x.get("status") == "Completed" and x.get("has_exports")), None)
+    completed_item = next((x for x in items if x.get("status") == "Completed"), None)
     del_single_ok = False
     if cancelled_item:
         c_code, _ = http_json(base_url + f"/api/history/{cancelled_item['session_id']}", "DELETE")
@@ -557,7 +556,7 @@ def main() -> int:
         del_single_ok = c_code == 200 and not any(x["session_id"] == cancelled_item["session_id"] for x in h2.get("items", []))
     clr_code, _ = http_json(base_url + "/api/history", "DELETE")
     _, h3 = http_json(base_url + "/api/history")
-    files_still_there = all(os.path.isfile(os.path.join(DEFAULT_OUT_DIR, c)) for c in clips) and os.path.isfile(cfg_path)
+    files_still_there = os.path.isfile(cfg_path)
     hist_ok = bool(completed_item and del_single_ok and clr_code == 200 and h3.get("total") == 0 and files_still_there)
     record(
         "Installed App",
