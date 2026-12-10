@@ -315,6 +315,79 @@ def test_7_flask_settings_and_ui_contract():
     print("[PASS] (7) /api/settings/humor CRUD, default Studio prompt, and Settings-only preset placement verified")
 
 
+def test_8_cancel_clean_state_and_no_glitch():
+    import reelvyn_arc as ra
+
+    with tempfile.TemporaryDirectory() as td:
+        old_home = os.environ.get("REELVYN_HOME")
+        os.environ["REELVYN_HOME"] = td
+        ra.setup_dirs()
+        old_s = dict(ra.S)
+        try:
+            with ra.app.test_client() as cl:
+                # 1. Start simulated running job with partial state
+                with ra.STATE_LOCK:
+                    ra.S.update(
+                        state="running",
+                        phase="transcript",
+                        stage_num=6,
+                        stage_name="Transcribing peaks",
+                        overall_pct=42.0,
+                        eta_sec=55,
+                        cur_clip="partial.mp4",
+                        clip_pct=37.5,
+                        cancel=False,
+                        job="JOB_CANCEL_TEST",
+                        peaks=[{"i": 1, "t": 120.0, "start": 100.0, "end": 125.0, "score": 70.0, "hits": 5}],
+                        peaks_rev=2,
+                        chat_peaks=[{"t": 120.0}],
+                        chat_status="loading",
+                        chat_message="Fetching chat replay... 500 messages",
+                        cam_warning="Sample notice",
+                        preview=True,
+                        clips=[],
+                    )
+
+                # 2. /api/cancel immediately exposes cancelling=True & stage_name="Cancelling..."
+                rc = cl.post("/api/cancel", json={"job": "JOB_CANCEL_TEST"}, headers={"Host": "127.0.0.1:5000"})
+                assert rc.status_code == 200 and rc.get_json().get("cancelling") is True
+                st_mid = cl.get("/api/status", headers={"Host": "127.0.0.1:5000"}).get_json()
+                assert st_mid["cancelling"] is True, f"Expected cancelling=True in /api/status, got {st_mid}"
+                assert st_mid["stage_name"] == "Cancelling..."
+                assert st_mid["cur_clip"] == "" and st_mid["eta_sec"] is None
+
+                # 3. set_stage() must be a no-op once S["cancel"] is True
+                ra.set_stage("Segment retrieval", 1, 2, "segments", "segments")
+                assert ra.S["stage_name"] == "Cancelling...", f"set_stage overwrote cancelled stage: {ra.S['stage_name']}"
+                assert ra.S["overall_pct"] == 42.0
+
+                # 4. _apply_cancelled_state(..., clear_partial_analysis=True) resets partial peaks/chat cleanly while preserving exported clips
+                exported_mp4 = os.path.join(ra.OUT, "already_exported_clip.mp4")
+                with open(exported_mp4, "wb") as f:
+                    f.write(b"\x00" * 4096)
+                ra.S["clips"] = ["already_exported_clip.mp4"]
+                ra._apply_cancelled_state(None, "", "Operation cancelled cleanly.", clear_partial_analysis=True)
+                assert ra.S["state"] == "cancelled" and ra.S["cancel"] is False
+                assert ra.S["peaks"] == [] and ra.S["chat_peaks"] == []
+                assert ra.S["chat_message"] == "" and ra.S["cam_warning"] == ""
+                assert ra.S["preview"] is False
+                assert ra.S["clips"] == ["already_exported_clip.mp4"], "Verified exported clips must remain after cancel"
+
+                # 5. PAGE JS contains zero-flicker cancel guards
+                html = cl.get("/", headers={"Host": "127.0.0.1:5000"}).get_data(as_text=True)
+                assert "let pollSeq = 0, appliedPollSeq = 0, activeJobId = '', submitInFlight = false, cancelPendingJob = '';" in html
+                assert "const cancelling = !!s.cancelling || (run && !!cancelPendingJob" in html
+                assert "$('bC').disabled = !run || cancelling;" in html
+        finally:
+            ra.S.clear()
+            ra.S.update(old_s)
+            if old_home is None:
+                os.environ.pop("REELVYN_HOME", None)
+            else:
+                os.environ["REELVYN_HOME"] = old_home
+    print("[PASS] (8) Cancel glitch guards: cancelling status, set_stage freeze, partial state cleanup & zero-flicker JS")
+
+
 if __name__ == "__main__":
     test_1_donation_sub_flood_never_outranks_laughter()
     test_2_raid_flood_ignored()
@@ -323,4 +396,5 @@ if __name__ == "__main__":
     test_5_joke_centered_clip_boundaries()
     test_6_humor_judge_and_why_line()
     test_7_flask_settings_and_ui_contract()
-    print("\nALL MEME / HUMOR UNIT TESTS PASSED (7/7)")
+    test_8_cancel_clean_state_and_no_glitch()
+    print("\nALL MEME / HUMOR UNIT TESTS PASSED (8/8)")

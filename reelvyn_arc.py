@@ -714,6 +714,8 @@ _STAGE_START_T = [0.0, 0]
 
 
 def set_stage(stage_name: str, done=0, total=0, unit="", sub_phase: str = "", display_name: str = ""):
+    if S.get("cancel") or S.get("state") in ("cancelled", "error", "done"):
+        return
     num_id, pct_end = STAGE_MAP.get(stage_name, (0, 0))
     prev_end = STAGES[num_id - 2][2] if num_id >= 2 else 0
     now = time.time()
@@ -1067,6 +1069,8 @@ def _resolve_audio_only_stream(src: str, audio_url_cache: dict, force_refresh: b
             rec = {"url": url, "headers": info.get("http_headers") or {}}
             audio_url_cache[cid] = rec
             return rec
+    except Cancelled:
+        raise
     except Exception:
         pass
     return None
@@ -1106,6 +1110,7 @@ def fetch_audio_slice_90s(src: str, start_s: float, end_s: float, out_wav: str, 
         except Cancelled:
             raise
         except Exception:
+            check_cancel()
             if os.path.isfile(out_wav):
                 try:
                     os.remove(out_wav)
@@ -2917,7 +2922,11 @@ def _execute_render_stage(sel_ids: set[int], cam, captions: bool, credit: str, m
             S["cur_clip"] = name
 
         def _on_pct(pct_val: float):
+            if S.get("cancel") or S.get("state") in ("cancelled", "error", "done"):
+                return
             with done_lock:
+                if S.get("cancel") or S.get("state") in ("cancelled", "error", "done"):
+                    return
                 clip_prog_map[p["i"]] = pct_val
                 S["clip_pct"] = round(pct_val, 1)
                 S["cur_clip"] = name
@@ -3121,36 +3130,51 @@ def _ai_engine_label(ai_cfg: dict) -> str:
     return "Local AI (faster-whisper + MiniLM-L6-v2)"
 
 
-def _apply_cancelled_state(sess_state: dict | None, source: str, msg: str) -> None:
+def _apply_cancelled_state(sess_state: dict | None, source: str, msg: str, clear_partial_analysis: bool = False) -> None:
     """Terminates children, removes temporary scratch files, and resets live progress state on cancellation."""
+    _cancel_prefetch()
     prev_stage = S.get("stage_name") or "interrupted"
     kill_all()
     cleanup_segments()
-    wipe_temp(keep_segments=False, keep_previews=False)
+    wipe_temp(keep_segments=False, keep_previews=not clear_partial_analysis)
     verified_clips = sorted(_verify_disk_clips(list(S.get("clips") or [])))
     with STATE_LOCK:
         target_cnt = int(S.get("clips_target") or len(verified_clips))
         failed_cnt = len(S.get("failed_clips") or [])
-        S.update(
-            state="cancelled",
-            phase="cancelled",
-            stage_num=0,
-            stage_name="Cancelled",
-            overall_pct=0.0,
-            eta_sec=None,
-            progress=[0, 0, ""],
-            cur_clip="",
-            clip_pct=0.0,
-            cancel=False,
-            chat_status="cancelled" if S.get("chat_status") == "loading" else S.get("chat_status", "idle"),
-            clips=verified_clips,
-            clips_done=len(verified_clips),
-            export_summary={
+        upd = {
+            "state": "cancelled",
+            "phase": "cancelled",
+            "stage_num": 0,
+            "stage_name": "Cancelled",
+            "overall_pct": 0.0,
+            "eta_sec": None,
+            "progress": [0, 0, ""],
+            "cur_clip": "",
+            "clip_pct": 0.0,
+            "cancel": False,
+            "chat_status": "idle" if clear_partial_analysis else ("cancelled" if S.get("chat_status") == "loading" else S.get("chat_status", "idle")),
+            "clips": verified_clips,
+            "clips_done": len(verified_clips),
+            "export_summary": {
                 "requested": max(target_cnt, len(verified_clips)),
                 "succeeded": len(verified_clips),
                 "failed": failed_cnt,
             },
-        )
+        }
+        if clear_partial_analysis:
+            upd.update(
+                peaks=[],
+                peaks_rev=int(S.get("peaks_rev", 0)) + 1,
+                spare_candidates=[],
+                chat_peaks=[],
+                chat_message="",
+                cam_warning="",
+                preview=False,
+                next_batch=None,
+            )
+        elif upd["chat_status"] == "cancelled":
+            upd["chat_message"] = ""
+        S.update(upd)
     if sess_state is not None and STORE is not None and source:
         sess_state["interrupted_stage"] = prev_stage
         sess_state["status"] = "Cancelled"
@@ -3433,7 +3457,7 @@ def job_analyze(
             log("Stage 3: Fetching Live Chat Replay & scanning top comment timestamps in parallel (no video/audio yet)...")
 
             def _on_chat_prog(n_msg: int):
-                if S.get("job") == job:
+                if S.get("job") == job and S.get("state") == "running" and not S.get("cancel"):
                     S["chat_message"] = f"Fetching chat replay... {n_msg:,} messages"
                     S["progress"] = [n_msg, 0, "msgs"]
 
@@ -3932,8 +3956,17 @@ def job_analyze(
             sess_state,
             source,
             "Operation cancelled. Completed checkpoints & exported clips are preserved in your local app folders.",
+            clear_partial_analysis=True,
         )
     except Exception as e:
+        if S.get("cancel"):
+            _apply_cancelled_state(
+                sess_state,
+                source,
+                "Operation cancelled. Completed checkpoints & exported clips are preserved in your local app folders.",
+                clear_partial_analysis=True,
+            )
+            return
         log(f"ERROR: {e}")
         if sess_state is not None and STORE is not None:
             sess_state["interrupted_stage"] = "error"
@@ -3973,6 +4006,13 @@ def job_make(sel, cam, captions, credit, model_name, logo, opts, use_len, brandi
             "Render cancelled. Partial file deleted; previously exported clips remain in your outputs folder.",
         )
     except Exception as e:
+        if S.get("cancel"):
+            _apply_cancelled_state(
+                sess_state,
+                S.get("source", ""),
+                "Render cancelled. Partial file deleted; previously exported clips remain in your outputs folder.",
+            )
+            return
         log(f"ERROR: {e}")
         if sess_state is not None and STORE is not None and S.get("source"):
             sess_state["status"] = "Failed"
@@ -4070,7 +4110,7 @@ def status():
     except Exception:
         pass
     return jsonify(
-        version=APP_VERSION, auto_fallback=auto_fb,
+        version=APP_VERSION, auto_fallback=auto_fb, cancelling=bool(S.get("cancel")),
         state=S["state"], phase=S["phase"],
         stage_num=S["stage_num"], stage_name=S["stage_name"],
         overall_pct=S["overall_pct"], eta_sec=S["eta_sec"],
@@ -4200,6 +4240,7 @@ def api_analyze():
         return jerr(str(e), 400)
     if not BUSY.acquire(blocking=False):
         return jerr("Another task is currently running.", 409)
+    _cancel_prefetch()
     job = _new_job_id()
     with STATE_LOCK:
         S.update(
@@ -4241,6 +4282,11 @@ _PREFETCH_LOCK = threading.Lock()
 _PREFETCH_TOKEN = [0]
 
 
+def _cancel_prefetch() -> None:
+    with _PREFETCH_LOCK:
+        _PREFETCH_TOKEN[0] += 1
+
+
 @app.post("/api/prefetch_chat")
 def api_prefetch_chat():
     """On URL paste: validates the 11-char video ID and fetches ONLY live chat replay (no video, no audio)."""
@@ -4253,24 +4299,35 @@ def api_prefetch_chat():
     except Exception:
         return jsonify(ok=False, skipped=True)
 
-    if S.get("state") == "running" or STORE is None:
+    if S.get("state") == "running" or S.get("cancel") or STORE is None:
         return jsonify(ok=True, deferred=True, video_id=vid)
 
     with _PREFETCH_LOCK:
         _PREFETCH_TOKEN[0] += 1
         tok = _PREFETCH_TOKEN[0]
 
+    def _prefetch_ok() -> bool:
+        return (
+            tok == _PREFETCH_TOKEN[0]
+            and not S.get("cancel")
+            and S.get("state") not in ("running", "cancelled")
+        )
+
+    def _prefetch_check_cancel():
+        if not _prefetch_ok():
+            raise Cancelled()
+
     def _bg_prefetch():
         cid = canonical_source_id(src)
         sess_dir = STORE.session_dir(src)
-        if S.get("state") in ("idle", "done", "ready", "cancelled"):
+        if S.get("state") in ("idle", "done", "ready") and not S.get("cancel"):
             S["source"] = src
             S["video_id"] = vid
             S["chat_status"] = "loading"
             S["chat_message"] = "Fetching chat replay... 0 messages"
         try:
             meta = get_meta(src)
-            if tok != _PREFETCH_TOKEN[0] or S.get("state") == "running":
+            if not _prefetch_ok():
                 return
             S["meta"] = meta
             res = fetch_live_chat_replay(
@@ -4278,17 +4335,19 @@ def api_prefetch_chat():
                 has_live_chat=bool(meta.get("has_live_chat", False)),
                 sess_dir=sess_dir, ytdlp_cmd_fn=ytdlp_cmd, popen_fn=popen,
                 kill_tree_fn=kill_tree, untrack_fn=untrack,
-                check_cancel_fn=lambda: None,
+                check_cancel_fn=_prefetch_check_cancel,
                 progress_cb=lambda n: (
                     S.update(chat_message=f"Fetching chat replay... {n:,} messages")
-                    if (tok == _PREFETCH_TOKEN[0] and S.get("state") != "running") else None
+                    if _prefetch_ok() else None
                 ),
             )
-            if tok == _PREFETCH_TOKEN[0] and S.get("state") != "running":
+            if _prefetch_ok():
                 S["chat_status"] = res.get("status", "unavailable")
                 S["chat_message"] = res.get("status_message", "")
+        except Cancelled:
+            return
         except Exception:
-            if tok == _PREFETCH_TOKEN[0] and S.get("state") != "running":
+            if _prefetch_ok():
                 S["chat_status"] = "unavailable"
                 S["chat_message"] = "Could not pre-fetch chat replay (will retry on Generate)."
 
@@ -4451,6 +4510,7 @@ def api_approve_next():
         return jerr(str(e), 400)
     if not BUSY.acquire(blocking=False):
         return jerr("Another task is currently running.", 409)
+    _cancel_prefetch()
     job = _new_job_id()
     with STATE_LOCK:
         S.update(
@@ -4497,6 +4557,7 @@ def api_resume():
         return jerr(str(e), 400)
     if not BUSY.acquire(blocking=False):
         return jerr("Another task is currently running.", 409)
+    _cancel_prefetch()
     job = _new_job_id()
     with STATE_LOCK:
         S.update(
@@ -5354,6 +5415,7 @@ def api_save_zip():
 def api_cancel():
     d = request.get_json(silent=True) or {}
     req_job = str(d.get("job") or "").strip() if isinstance(d, dict) else ""
+    _cancel_prefetch()
     with STATE_LOCK:
         if S.get("state") != "running":
             return jsonify(ok=True, ignored=True)
@@ -5361,8 +5423,12 @@ def api_cancel():
         if req_job and cur_job and req_job != cur_job:
             return jsonify(ok=True, ignored=True)
         S["cancel"] = True
+        S["stage_name"] = "Cancelling..."
+        S["eta_sec"] = None
+        S["cur_clip"] = ""
+        S["clip_pct"] = 0.0
     kill_all()
-    return jsonify(ok=True, job=S.get("job"))
+    return jsonify(ok=True, job=S.get("job"), cancelling=True)
 
 
 @app.get("/api/zip")
@@ -10066,7 +10132,7 @@ span.hist-url { color: var(--sub); }
 
 <script>
 let shownJob = '', shownPeaksRev = -1, lastClipsKey = '', lastDiskKey = '', lastFailKey = '', job = '', lastLogText = '', resumableTop = null;
-let pollSeq = 0, appliedPollSeq = 0, activeJobId = '', submitInFlight = false;
+let pollSeq = 0, appliedPollSeq = 0, activeJobId = '', submitInFlight = false, cancelPendingJob = '';
 let detectedCams = [], primaryCamOrig = '';
 let customLogoUrl = '', diskOutputs = [], activeFeaturedName = '';
 let srcPrefetchTimer = null, lastPrefetchedUrl = '';
@@ -10767,6 +10833,7 @@ async function analyze(resumeFlag) {
     return;
   }
   submitInFlight = true;
+  cancelPendingJob = '';
   appliedPollSeq = pollSeq;
   shownJob = ''; shownPeaksRev = -1; lastFailKey = '';
   if (!resumeFlag) {
@@ -10823,6 +10890,7 @@ async function approveNext() {
   const maxClips = Math.max(1, Math.min(25, rawClips));
   const clipLen = parsePosInt('clipLen', 'Select Time', 10, 90);
   submitInFlight = true;
+  cancelPendingJob = '';
   appliedPollSeq = pollSeq;
   shownJob = '';
   const cs = $('capStyle').value;
@@ -10852,6 +10920,7 @@ async function resumeSession(overrideSrc) {
   const bcfg = getBrandingCfg();
   switchNav('home');
   submitInFlight = true;
+  cancelPendingJob = '';
   appliedPollSeq = pollSeq;
   shownJob = '';
   try {
@@ -10895,7 +10964,19 @@ async function prev() {
   $('bP').disabled = false;
 }
 async function cancel() {
+  cancelPendingJob = job || activeJobId || '__any__';
+  appliedPollSeq = pollSeq;
   if ($('bC')) { $('bC').disabled = true; $('bC').textContent = 'Cancelling...'; }
+  if ($('stateBadge')) $('stateBadge').textContent = 'Cancelling...';
+  if ($('procStateTxt')) $('procStateTxt').textContent = 'Cancelling...';
+  if ($('homeProcState')) $('homeProcState').textContent = 'Cancelling...';
+  if ($('homeProcStage')) $('homeProcStage').textContent = 'Cancelling…';
+  if ($('homeProcEta')) $('homeProcEta').textContent = '';
+  if ($('stStage')) $('stStage').textContent = 'Cancelling...';
+  if ($('stEta')) $('stEta').textContent = '--';
+  if ($('bar')) $('bar').classList.remove('ind');
+  if ($('compactProcBar')) $('compactProcBar').classList.remove('ind');
+  if ($('clipSub')) $('clipSub').style.display = 'none';
   try { await J('/api/cancel', { job }); } catch (e) {}
   setTimeout(poll, 350);
 }
@@ -11784,28 +11865,32 @@ async function poll() {
   }
 
   const run = s.state === 'running';
+  if (!run) cancelPendingJob = '';
+  const cancelling = !!s.cancelling || (run && !!cancelPendingJob && (!s.job || cancelPendingJob === '__any__' || s.job === cancelPendingJob));
   const bm = !!s.batch_mode;
   $('bA').disabled = run;
-  $('bA').classList.toggle('is-loading', run);
+  $('bA').classList.toggle('is-loading', run && !cancelling);
   if ($('bM')) $('bM').disabled = run;
-  $('bC').disabled = !run;
-  if (!run) $('bC').textContent = 'Cancel';
+  $('bC').disabled = !run || cancelling;
+  $('bC').textContent = cancelling ? 'Cancelling...' : 'Cancel';
   if ($('bApprove')) $('bApprove').disabled = run;
 
   const fullAi = s.active_ai_engine || 'Local AI';
   $('aiEnginePill').textContent = fullAi;
   $('aiEnginePill').title = fullAi;
 
-  const statusText = run
-    ? ((bm ? `Batch ${s.batch_num}/${s.total_batches} · ` : '') + s.stage_name)
-    : (s.state === 'awaiting_approval' && bm ? `Batch ${s.batch_num} Ready · Awaiting Approval`
-       : s.state === 'done' ? 'Completed' : s.state === 'ready' ? 'Moments Ranked' : s.state === 'cancelled' ? 'Cancelled' : s.state === 'error' ? 'Error' : 'Ready');
+  const statusText = cancelling
+    ? 'Cancelling...'
+    : (run
+       ? ((bm ? `Batch ${s.batch_num}/${s.total_batches} · ` : '') + s.stage_name)
+       : (s.state === 'awaiting_approval' && bm ? `Batch ${s.batch_num} Ready · Awaiting Approval`
+          : s.state === 'done' ? 'Completed' : s.state === 'ready' ? 'Moments Ranked' : s.state === 'cancelled' ? 'Cancelled' : s.state === 'error' ? 'Error' : 'Ready'));
 
   [ $('stateBadge').parentElement, $('procStatePill') ].forEach(sp => {
     if (!sp) return;
     sp.classList.remove('err', 'busy');
     if (s.state === 'error') sp.classList.add('err');
-    else if (run || s.state === 'awaiting_approval') sp.classList.add('busy');
+    else if ((run && !cancelling) || s.state === 'awaiting_approval') sp.classList.add('busy');
   });
   $('stateBadge').textContent = statusText;
   if ($('procStateTxt')) $('procStateTxt').textContent = statusText;
@@ -11814,42 +11899,44 @@ async function poll() {
   $('batchIdxWrap').style.display = bm ? 'flex' : 'none';
   $('batchStrip').style.display = bm ? 'flex' : 'none';
 
-  const pct = (s.state === 'done' || s.state === 'awaiting_approval') ? 100 : (s.overall_pct || 0);
+  const pct = (s.state === 'done' || s.state === 'awaiting_approval') ? 100 : (cancelling ? 0 : (s.overall_pct || 0));
   $('stPct').textContent = pct.toFixed(0) + '%';
-  $('stStage').textContent = s.stage_num ? `${s.stage_num}/13 ${s.stage_name}` : (s.state === 'cancelled' ? 'Cancelled' : 'Idle');
+  $('stStage').textContent = cancelling ? 'Cancelling...' : (s.stage_num ? `${s.stage_num}/13 ${s.stage_name}` : (s.state === 'cancelled' ? 'Cancelled' : 'Idle'));
   $('stClips').textContent = `${s.clips_done || 0} / ${s.clips_target || 0}`;
 
   const m = s.metrics || {};
-  if (run && s.eta_sec != null) $('stEta').textContent = '~' + fm(s.eta_sec);
-  else if (m.render_sec > 0 || m.analysis_sec > 0) $('stEta').textContent = `${m.analysis_sec + m.render_sec}s`;
+  if (run && !cancelling && s.eta_sec != null) $('stEta').textContent = '~' + fm(s.eta_sec);
+  else if (!cancelling && (m.render_sec > 0 || m.analysis_sec > 0)) $('stEta').textContent = `${m.analysis_sec + m.render_sec}s`;
   else $('stEta').textContent = '--';
 
-  $('bar').className = (run && (!s.progress || !s.progress[1]) && pct < 2) ? 'ind' : '';
+  $('bar').className = (run && !cancelling && (!s.progress || !s.progress[1]) && pct < 2) ? 'ind' : '';
   $('bar').firstChild.style.width = pct + '%';
 
   const cpBar = $('compactProcBar');
   if (cpBar) {
     cpBar.classList.remove('busy', 'err', 'ind');
     if (s.state === 'error') cpBar.classList.add('err');
-    else if (run || s.state === 'awaiting_approval') cpBar.classList.add('busy');
-    if (run && (!s.progress || !s.progress[1]) && pct < 2) cpBar.classList.add('ind');
+    else if ((run && !cancelling) || s.state === 'awaiting_approval') cpBar.classList.add('busy');
+    if (run && !cancelling && (!s.progress || !s.progress[1]) && pct < 2) cpBar.classList.add('ind');
     if ($('homeProcState')) $('homeProcState').textContent = statusText;
     if ($('homeProcBar')) $('homeProcBar').style.width = pct + '%';
     if ($('homeProcPct')) $('homeProcPct').textContent = pct.toFixed(0) + '%';
     if ($('homeProcStage')) {
-      const liveChatSub = (run && s.stage_num === 3 && s.chat_message) ? s.chat_message : '';
-      $('homeProcStage').textContent = liveChatSub || (s.stage_num ? `${s.stage_num}/13 ${s.stage_name}` : (s.state === 'done' ? 'Completed' : s.state === 'ready' ? 'Moments ready — open Moments tab to render' : s.state === 'cancelled' ? 'Cancelled' : 'Idle'));
+      const liveChatSub = (run && !cancelling && s.stage_num === 3 && s.chat_message) ? s.chat_message : '';
+      $('homeProcStage').textContent = cancelling
+        ? 'Cancelling…'
+        : (liveChatSub || (s.stage_num ? `${s.stage_num}/13 ${s.stage_name}` : (s.state === 'done' ? 'Completed' : s.state === 'ready' ? 'Moments ready — open Moments tab to render' : s.state === 'cancelled' ? 'Cancelled' : 'Idle')));
     }
     if ($('homeProcClips')) $('homeProcClips').textContent = `${s.clips_done || 0} / ${s.clips_target || 0} clips`;
-    if ($('homeProcEta')) $('homeProcEta').textContent = (run && s.eta_sec != null) ? ('ETA ~' + fm(s.eta_sec)) : '';
+    if ($('homeProcEta')) $('homeProcEta').textContent = (run && !cancelling && s.eta_sec != null) ? ('ETA ~' + fm(s.eta_sec)) : '';
   }
   const hasPeaksNow = Array.isArray(s.peaks) && s.peaks.length > 0;
-  if ($('bRerank')) $('bRerank').hidden = !(!run && hasPeaksNow);
+  if ($('bRerank')) $('bRerank').hidden = !(!run && !cancelling && s.state !== 'cancelled' && hasPeaksNow);
   if ($('bDeepSearch')) {
-    $('bDeepSearch').hidden = !(!run && hasPeaksNow);
-    $('bDeepSearch').disabled = run;
+    $('bDeepSearch').hidden = !(!run && !cancelling && s.state !== 'cancelled' && hasPeaksNow);
+    $('bDeepSearch').disabled = run || cancelling;
   }
-  if ($('hdrProcDot')) $('hdrProcDot').hidden = !run;
+  if ($('hdrProcDot')) $('hdrProcDot').hidden = !run || cancelling;
   const mb = $('hdrMomentsBadge');
   if (mb) {
     const pkLen = Array.isArray(s.peaks) ? s.peaks.length : 0;
@@ -11857,7 +11944,7 @@ async function poll() {
     mb.textContent = String(pkLen);
   }
 
-  if (run && s.cur_clip) {
+  if (run && !cancelling && s.cur_clip) {
     $('clipSub').style.display = 'flex';
     $('curClipLbl').textContent = 'Rendering: ' + s.cur_clip;
     $('clipBar').style.width = (s.clip_pct || 0) + '%';
@@ -11866,7 +11953,7 @@ async function poll() {
     $('clipSub').style.display = 'none';
   }
 
-  updateStageChips(s.stage_num || 0, s.state);
+  updateStageChips(cancelling ? 0 : (s.stage_num || 0), cancelling ? 'cancelled' : s.state);
 
   if (bm && s.batches && s.batches.length) {
     $('batchPills').innerHTML = s.batches.map(b =>
@@ -11904,17 +11991,19 @@ async function poll() {
 
   const pr = s.progress || [0, 0, ''];
   const errLine = (s.state === 'error' && Array.isArray(s.log)) ? ([...s.log].reverse().find(l => /^ERROR:/i.test(l)) || '') : '';
-  $('ph').textContent = run
-    ? ((s.stage_num === 3 && s.chat_message) ? `Stage 3/13 — ${s.chat_message}` : (`Stage ${s.stage_num}/13 (${s.stage_name})` + (pr[1] > 0 ? ` — ${pr[0]}/${pr[1]} ${pr[2]}` : '')))
-    : (s.state === 'error' ? (errLine || 'Error occurred — check Console Output below.')
-       : (s.state === 'cancelled'
-          ? (s.clips && s.clips.length
-             ? 'Cancelled · Previously exported Shorts remain in the Media Library.'
-             : 'Cancelled · Ready to start a new generation.')
-          : (bm && s.state === 'awaiting_approval' ? `Batch ${s.batch_num} complete — awaiting approval for Batch ${s.next_batch}.`
-             : s.state === 'ready' ? 'Moments ranked — review below and click Render Selected Shorts.'
-             : s.state === 'done' ? 'Finished! Exported Shorts are ready in the Media Library.'
-             : 'Idle · Paste a YouTube URL, select clips (1–25), and click Generate Shorts.')));
+  $('ph').textContent = cancelling
+    ? 'Cancelling job cleanly...'
+    : (run
+       ? ((s.stage_num === 3 && s.chat_message) ? `Stage 3/13 — ${s.chat_message}` : (`Stage ${s.stage_num}/13 (${s.stage_name})` + (pr[1] > 0 ? ` — ${pr[0]}/${pr[1]} ${pr[2]}` : '')))
+       : (s.state === 'error' ? (errLine || 'Error occurred — check Console Output below.')
+          : (s.state === 'cancelled'
+             ? (s.clips && s.clips.length
+                ? 'Cancelled · Previously exported Shorts remain in the Media Library.'
+                : 'Cancelled · Ready to start a new generation.')
+             : (bm && s.state === 'awaiting_approval' ? `Batch ${s.batch_num} complete — awaiting approval for Batch ${s.next_batch}.`
+                : s.state === 'ready' ? 'Moments ranked — review below and click Render Selected Shorts.'
+                : s.state === 'done' ? 'Finished! Exported Shorts are ready in the Media Library.'
+                : 'Idle · Paste a YouTube URL, select clips (1–25), and click Generate Shorts.'))));
 
   const encTxt = m.encoder || 'Local CPU';
   const shortEnc = encTxt.replace(/\s*\([^)]*\)/, '').trim() || encTxt;
@@ -11934,7 +12023,7 @@ async function poll() {
   $('lwarn').textContent = s.logo_ok ? '' : 'Official logo.png missing';
 
   if ($('chatStatusBanner')) {
-    if (s.chat_message && s.chat_status && s.chat_status !== 'idle' && s.chat_status !== 'disabled') {
+    if (!cancelling && s.state !== 'cancelled' && s.chat_message && s.chat_status && s.chat_status !== 'idle' && s.chat_status !== 'disabled') {
       $('chatStatusBanner').style.display = 'flex';
       $('chatStatusBanner').textContent = s.chat_message;
     } else {
@@ -11944,7 +12033,7 @@ async function poll() {
   }
 
   const curRev = Number(s.peaks_rev || 0);
-  if (s.peaks && s.peaks.length && (shownJob !== s.job + '_' + s.batch_num + ':' + s.state || shownPeaksRev !== curRev)) {
+  if (!cancelling && s.peaks && s.peaks.length && (shownJob !== s.job + '_' + s.batch_num + ':' + s.state || shownPeaksRev !== curRev)) {
     const firstShow = (shownJob !== s.job + '_' + s.batch_num + ':' + s.state);
     shownJob = s.job + '_' + s.batch_num + ':' + s.state;
     shownPeaksRev = curRev;
@@ -12009,7 +12098,7 @@ async function poll() {
     }).join('');
     updateSelCount();
     if (firstShow && (s.state === 'ready' || s.state === 'done')) prev();
-  } else if (!s.peaks || !s.peaks.length) {
+  } else if (!cancelling && (!s.peaks || !s.peaks.length)) {
     shownJob = ''; shownPeaksRev = -1;
     detectedCams = [];
     primaryCamOrig = '';
