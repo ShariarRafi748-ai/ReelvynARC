@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Reelvyn ARC — Turn Any Video Into Viral Shorts (Free, Local Windows App)</title>
+  <meta name="description" content="Free local Windows desktop app that turns YouTube streams and VODs into 9:16 viral Shorts using chat-first laughter detection, a local CPU humor judge, and karaoke captions — no paid APIs." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Reelvyn ARC — Turn Any Video Into Viral Shorts" />
+  <meta property="og:description" content="Chat-first moment detection, local CPU humor judging, multi-facecam 9:16 Shorts export, and free Drive upload — 100% local on Windows." />
+  <meta property="og:url" content="https://shariarrafi748-ai.github.io/ReelvynARC/" />
+  <meta property="og:image" content="https://shariarrafi748-ai.github.io/ReelvynARC/assets/screenshot-studio.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="nav-wrap">
+    <div class="container nav">
+      <a class="brand" href="#top">
+        <img src="assets/logo.png" alt="Reelvyn ARC" width="34" height="34" />
+        <span>Reelvyn <strong>ARC</strong></span>
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="#demo">Demo</a>
+        <a href="#screenshots">Screenshots</a>
+        <a href="#features">Features</a>
+        <a href="#how-it-works">How It Works</a>
+        <a href="#requirements">Requirements</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+      <a class="btn btn-primary btn-sm" href="https://github.com/ShariarRafi748-ai/ReelvynARC/releases/latest">Download Free</a>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container hero-inner">
+        <span class="pill">100% Local on Windows · Zero Paid APIs · Open Source</span>
+        <h1>Turn any video into <span class="grad">viral Shorts</span></h1>
+        <p class="hero-sub">
+          Paste a YouTube VOD or stream link. Reelvyn ARC scans Live Chat Replay first, transcribes only the hottest 90-second peaks, judges jokes locally on your CPU, and exports ready-to-post 9:16 Shorts with karaoke captions — without downloading the full video.
+        </p>
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="https://github.com/ShariarRafi748-ai/ReelvynARC/releases/latest">Download for Windows</a>
+          <a class="btn btn-ghost" href="https://github.com/ShariarRafi748-ai/ReelvynARC">View on GitHub</a>
+        </div>
+        <p class="hero-note">Windows 10 / 11 (64-bit) · Works on Intel i5 &amp; 8 GB RAM · Installer &amp; Portable ZIP</p>
+      </div>
+    </section>
+
+    <section id="demo" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>Watch the chat-first workflow</h2>
+          <p>Paste link &rarr; Generate Shorts &rarr; Chat-first stages &rarr; Ranked moments with Virality Score and &ldquo;Why this clip&rdquo;.</p>
+        </div>
+        <div class="media-frame">
+          <video autoplay muted loop playsinline controls poster="assets/screenshot-studio.png" width="1280" height="800">
+            <source src="assets/demo.mp4" type="video/mp4" />
+            <img src="assets/demo.gif" alt="Reelvyn ARC workflow demo" />
+          </video>
+        </div>
+      </div>
+    </section>
+
+    <section id="screenshots" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>Inside Reelvyn ARC</h2>
+          <p>A clean, focused dark studio built for fast clip discovery and review.</p>
+        </div>
+        <div class="shots-grid">
+          <figure class="shot-card">
+            <img src="assets/screenshot-studio.png" alt="Reelvyn ARC Studio screen" loading="lazy" width="1280" height="800" />
+            <figcaption>
+              <strong>Studio</strong> — Paste a YouTube stream URL, set your clip prompt (e.g. <em>funny meme moment</em>), and start clipping without downloading the full VOD.
+            </figcaption>
+          </figure>
+          <figure class="shot-card">
+            <img src="assets/screenshot-moments.png" alt="Reelvyn ARC Ranked Moments and 9:16 Preview" loading="lazy" width="1280" height="800" />
+            <figcaption>
+              <strong>Ranked Moments</strong> — Virality Score, Funny Score, &ldquo;Why this clip&rdquo; punchline breakdown, chat laughter stats, and live 9:16 PIP preview.
+            </figcaption>
+          </figure>
+          <figure class="shot-card">
+            <img src="assets/screenshot-processing.png" alt="Reelvyn ARC Chat-First Processing Stages" loading="lazy" width="1280" height="800" />
+            <figcaption>
+              <strong>Chat-First Processing</strong> — Two-pass chat sampling, peak-only 90s Whisper transcription, local Qwen2.5 judging, and live hardware telemetry.
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>Built for funny, shareable clips — on your own PC</h2>
+          <p>No monthly subscriptions, no watermarks locked behind paywalls, and no cloud uploads required.</p>
+        </div>
+        <div class="feat-grid">
+          <article class="card">
+            <h3>Chat-First Peak Detection</h3>
+            <p>Finds viewer laughter bursts from Live Chat Replay and liked comment timestamps first, filtering bots, spammers, polls, raids, and sub floods.</p>
+          </article>
+          <article class="card">
+            <h3>Meme / Funny Preset</h3>
+            <p>Weights genuine laughter signals and streamer audio bursts so clips focus on real setup &rarr; punchline &rarr; reaction moments instead of random loud noises.</p>
+          </article>
+          <article class="card">
+            <h3>Local CPU Humor Judge</h3>
+            <p>Runs <code>Qwen2.5-1.5B-Instruct</code> locally via <code>llama-server</code> (with offline MiniLM fallback) to score each candidate and write a one-line &ldquo;Why this clip&rdquo; summary.</p>
+          </article>
+          <article class="card">
+            <h3>Long-Stream Two-Pass Sampling</h3>
+            <p>Scans 5–10+ hour VODs by sampling 60-second chat windows across the stream, then zooming into hot regions — never downloading all chat or full video.</p>
+          </article>
+          <article class="card">
+            <h3>Multi-Facecam &amp; 9:16 Export</h3>
+            <p>Local YuNet face detection automatically frames facecam + gameplay split-screen Shorts at 1080&times;1920 with animated karaoke captions and <code>.srt</code> subtitles.</p>
+          </article>
+          <article class="card">
+            <h3>Free Drive Upload &amp; QuickSync</h3>
+            <p>Hardware-accelerated <code>h264_qsv</code> rendering with CPU fallback, plus one-click export to your local Google Drive sync folder or optional OAuth upload.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="how-it-works" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>How it works in 3 steps</h2>
+          <p>Designed to keep CPU usage and bandwidth low even on multi-hour livestreams.</p>
+        </div>
+        <div class="steps-grid">
+          <div class="step-card">
+            <span class="step-num">01</span>
+            <h3>Paste any YouTube stream link</h3>
+            <p>Enter a VOD URL and optional prompt (like <em>funny meme moment</em> or <em>biggest fail</em>). Reelvyn ARC never downloads the full source video.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">02</span>
+            <h3>Chat-first + Local AI ranks jokes</h3>
+            <p>Two-pass chat sampling pinpoints top laughter spikes, Whisper transcribes only 90s peak slices, and the local Qwen2.5 judge picks the strongest punchlines.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">03</span>
+            <h3>Review &amp; export 9:16 Shorts</h3>
+            <p>Check the Virality Score, &ldquo;Why this clip&rdquo; line, and 9:16 preview — then render vertical MP4s with karaoke captions or send them straight to Drive.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="requirements" class="section">
+      <div class="container">
+        <div class="req-grid">
+          <div class="card">
+            <h2>System Requirements</h2>
+            <ul class="clean-list">
+              <li><strong>OS:</strong> Windows 10 (64-bit, 1903+) or Windows 11 (64-bit)</li>
+              <li><strong>CPU:</strong> Quad-core x64 with AVX2 (tested on Intel Core i5-10210U)</li>
+              <li><strong>RAM:</strong> 8 GB minimum (16 GB recommended)</li>
+              <li><strong>Graphics:</strong> Integrated GPU supported (Intel QuickSync <code>h264_qsv</code> + CPU fallback)</li>
+              <li><strong>Storage:</strong> ~800 MB for the app, ~1 GB one-time local humor model, ~2 GB working space</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h2>Known Limitations</h2>
+            <ul class="clean-list">
+              <li>6+ hour streams can take ~10–15 minutes for 3 clips (remote audio slice fetch + Whisper are the bottleneck).</li>
+              <li>Humor detection is automatic and imperfect; always review &ldquo;Why this clip&rdquo; before exporting.</li>
+              <li>Chat-first works only when the stream has Live Chat Replay; otherwise a lighter audio fallback is used.</li>
+              <li>First run downloads the local humor model (~1 GB) once for offline use.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="section">
+      <div class="container faq-wrap">
+        <div class="section-head">
+          <h2>Frequently Asked Questions</h2>
+        </div>
+        <details class="faq-item" open>
+          <summary>Is Reelvyn ARC really free with no API keys required?</summary>
+          <p>Yes. Whisper transcription, MiniLM semantic ranking, YuNet facecam detection, and the Qwen2.5-1.5B local humor judge all run directly on your Windows PC with zero paid APIs or accounts.</p>
+        </details>
+        <details class="faq-item">
+          <summary>Does it download the entire 6-hour YouTube video?</summary>
+          <p>No. Reelvyn ARC samples Live Chat Replay first, fetches only 90-second audio slices around detected peaks for transcription, and retrieves only the final short video segments you export.</p>
+        </details>
+        <details class="faq-item">
+          <summary>What if a video doesn&rsquo;t have Live Chat Replay?</summary>
+          <p>Reelvyn ARC automatically falls back to top liked comment timestamps and a lightweight audio peak scanner, still avoiding full-video transcription.</p>
+        </details>
+        <details class="faq-item">
+          <summary>Will it run on a regular laptop without a dedicated GPU?</summary>
+          <p>Yes — it is tuned specifically for Intel Core i5 laptops with 8 GB RAM and integrated graphics, using INT8 Whisper, quantized INT4 Qwen2.5 on CPU, and Intel QuickSync encoding.</p>
+        </details>
+      </div>
+    </section>
+
+    <section class="cta-band">
+      <div class="container cta-inner">
+        <h2>Ready to turn your next stream into Shorts?</h2>
+        <p>Download the free Windows installer or portable ZIP from GitHub Releases.</p>
+        <a class="btn btn-primary" href="https://github.com/ShariarRafi748-ai/ReelvynARC/releases/latest">Download Reelvyn ARC</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>Reelvyn ARC · MIT License · 100% Local AI Shorts Studio</span>
+      <div class="footer-links">
+        <a href="https://github.com/ShariarRafi748-ai/ReelvynARC">GitHub</a>
+        <a href="https://github.com/ShariarRafi748-ai/ReelvynARC/releases/latest">Releases</a>
+        <a href="https://github.com/ShariarRafi748-ai/ReelvynARC/blob/main/LICENSE">License</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

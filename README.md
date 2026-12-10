@@ -1,52 +1,94 @@
-# Reelvyn ARC
+<p align="center">
+  <img src="logo.png" alt="Reelvyn ARC Logo" width="140" />
+</p>
 
-**Reelvyn ARC** is a free AI video clipping and YouTube Shorts generator for Windows. Paste a YouTube link or drop in a local video, and it finds the best moments, cuts them into vertical 9:16 Shorts, and adds captions — with local AI that works offline.
+<h1 align="center">Reelvyn ARC</h1>
 
-🌐 Website: https://reelvynarc.tech
+<p align="center">
+  <strong>Turn any stream or video into viral 9:16 Shorts — 100% locally on Windows, with zero paid APIs.</strong>
+</p>
 
-## Download
+<p align="center">
+  <a href="https://github.com/ShariarRafi748-ai/ReelvynARC/releases/latest"><strong>Download for Windows</strong></a> ·
+  <a href="https://shariarrafi748-ai.github.io/ReelvynARC/"><strong>Project Website</strong></a> ·
+  <a href="#screenshots"><strong>Screenshots</strong></a> ·
+  <a href="#known-limitations"><strong>Known Limitations</strong></a>
+</p>
 
-Get the latest release from the [Releases page](https://github.com/ShariarRafi748-ai/ReelvynARC/releases) or from [reelvynarc.tech](https://reelvynarc.tech):
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="Reelvyn ARC Demo Workflow" width="860" />
+</p>
 
-- **Installer** — `ReelvynARC-Setup-1.0.0-win64.exe` (recommended): installs with Start Menu and Desktop shortcuts and a clean uninstaller.
-- **Portable** — `ReelvynARC-1.0.0-Portable-win64.zip`: extract anywhere and run `ReelvynARC.exe`. All data stays inside the folder.
+---
 
-No Python, FFmpeg, or Git needed — everything is bundled.
+## Screenshots
+
+| Studio — Paste URL & AI Prompt | Ranked Moments & 9:16 PIP Preview |
+| :---: | :---: |
+| ![Reelvyn ARC Studio](docs/assets/screenshot-studio.png) | ![Reelvyn ARC Ranked Moments](docs/assets/screenshot-moments.png) |
+
+<p align="center">
+  <img src="docs/assets/screenshot-processing.png" alt="Reelvyn ARC Chat-First Processing Stages" width="760" />
+  <br />
+  <em>Chat-first processing stages — samples live chat first and transcribes only 90-second peak slices.</em>
+</p>
+
+---
 
 ## Features
 
-- **AI peak detection** — finds the moments worth clipping (reactions, laughter, big plays) from chat activity, audio, and video.
-- **YouTube Shorts in 9:16** — vertical clips with animated captions, ready to upload.
-- **Local AI, works offline** — Whisper transcription, MiniLM, and YuNet face detection run on your PC. No account or API key required.
-- **Optional Gemini mode** — plug in a Gemini API key for cloud AI if you want it.
-- **YouTube links and local files** — clip from a stream/VOD URL or a video already on your PC.
-- **Fast rendering** — FFmpeg with Intel QuickSync hardware acceleration (CPU fallback included).
-- **Captions included** — exports `.srt` subtitles alongside every clip.
+- **Chat-First Peak Detection** — Analyzes YouTube Live Chat Replay and top comment timestamps before touching video or audio, transcribing only 90-second slices around real peaks (never downloads the full source video).
+- **Meme / Funny Preset** — Prioritizes genuine viewer laughter (`KEKW`, `LMAO`, `OMEGALUL`, `💀`, `😂`), streamer laughter, and silence-to-burst comedic timing while filtering out bots, spammers, start-of-stream hellos, polls, raids, and sub/donation floods.
+- **Local Humor Judge** — Runs `Qwen2.5-1.5B-Instruct` (CPU INT4 via `llama-server`) locally on the top candidates to verify setup → punchline → reaction and generate a one-line **"Why this clip"** explanation, with offline `MiniLM-L6-v2` fallback.
+- **Long-Stream Two-Pass Sampling** — Handles 5–10+ hour VODs via InnerTube `playerOffsetMs` sampling (Pass 1 scans 60s windows across the stream; Pass 2 zooms into hot laughter regions) without downloading the entire chat log.
+- **Multi-Facecam Detection** — Local YuNet face detection frames single or multi-cam split-screen layouts (facecam top, gameplay bottom) cleanly.
+- **9:16 Shorts Export with Karaoke Captions** — Renders crisp `1080×1920` vertical MP4 Shorts with animated word-highlighted captions, `.srt` subtitles, and Intel QuickSync (`h264_qsv`) hardware acceleration (with CPU fallback).
+- **Free Google Drive Upload** — Export directly to a local Google Drive sync folder or via optional OAuth upload, with zero subscription fees.
+- **Fully Local & No Paid API Required** — Runs offline on everyday Windows laptops (Intel i5, 8 GB RAM, integrated graphics). Optional Gemini API mode is available if you choose to add your own key, never required.
 
-## System Requirements
+---
 
-- Windows 10 (64-bit, version 1903+) or Windows 11 (64-bit)
-- 8 GB RAM (16 GB recommended)
-- ~800 MB free for the app, ~2 GB working space
-- Internet only needed for YouTube URLs or the optional Gemini mode; local files and Local AI work fully offline
+## Install (Windows)
 
-Full details: [SYSTEM_REQUIREMENTS.md](SYSTEM_REQUIREMENTS.md)
+Download the latest release from the [GitHub Releases page](https://github.com/ShariarRafi748-ai/ReelvynARC/releases/latest):
 
-## Running from Source (developers)
+- **Installer (`ReelvynARC-Setup-*-win64.exe`)** — Recommended. Adds Start Menu & Desktop shortcuts and a clean uninstaller.
+- **Portable (`ReelvynARC-*-Portable-win64.zip`)** — Extract anywhere and run `ReelvynARC.exe`. All data stays inside the folder.
+
+No Python, FFmpeg, or Git setup is needed for the release builds.
+
+---
+
+## Build from Source
+
+Requires **Python 3.11** (64-bit) and **FFmpeg** on `PATH`.
 
 ```bat
+git clone https://github.com/ShariarRafi748-ai/ReelvynARC.git
+cd ReelvynARC
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
 run.bat
 ```
 
-Requires Python 3.11 and the packages in `requirements.txt`. See [BUILD_DESKTOP.md](BUILD_DESKTOP.md) for the full Windows build instructions (PyInstaller + Inno Setup).
-
-## Building the Desktop App
+To package the standalone Windows installer (`.exe`) and portable archive (`.zip`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build\build_desktop.ps1
 ```
 
-Artifacts land in `release/` — the installer `.exe` and the portable `.zip`.
+See [BUILD_DESKTOP.md](BUILD_DESKTOP.md) and [SYSTEM_REQUIREMENTS.md](SYSTEM_REQUIREMENTS.md) for full details.
+
+---
+
+## Known Limitations
+
+- **6+ hour streams can take ~10–15 minutes for 3 clips** (remote audio slice fetching + local CPU Whisper transcription are the main bottleneck).
+- **Humor detection is automatic and imperfect** — always review the **"Why this clip"** line and Virality Score in the Moments tab before exporting.
+- **Chat-first works only when the stream has Live Chat Replay**; for videos without chat replay, a lighter audio/comment fallback is used.
+- **First run downloads the local humor model (~1 GB)** once into your local `models/` folder so subsequent runs work offline.
+
+---
 
 ## License
 

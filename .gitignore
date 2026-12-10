@@ -28,6 +28,7 @@ llama_bin/
 *.gguf
 *.onnx
 *.mp4
+!docs/assets/demo.mp4
 
 # Secrets
 .env*
