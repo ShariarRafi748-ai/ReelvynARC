@@ -1663,6 +1663,99 @@ def analyze_audio_laughter_and_bursts(wav_path: str, slice_start: float = 0.0) -
     }
 
 
+_MUSIC_OR_BOILERPLATE_RE = re.compile(
+    r"(?:♪|♫|\[(?:music|applause|laughter|singing)\]|\((?:music|applause|singing)\)|"
+    r"thank you (?:so much )?for watching|thanks for watching|subtitles by|amara\.org|"
+    r"don't forget to subscribe|transcribed by)",
+    re.I,
+)
+
+
+def check_slice_has_speech(wav_path: str) -> dict:
+    """Fast ~20ms CPU audio gate to skip silent/music-only 90s slices BEFORE running faster-whisper."""
+    if not wav_path or not os.path.isfile(wav_path) or os.path.getsize(wav_path) < 4096:
+        return {"has_speech": False, "speech_sec": 0.0, "active_ratio": 0.0, "vocal_ratio": 0.0, "reason": "empty_wav"}
+    try:
+        with wave.open(wav_path, "rb") as wf:
+            sr = int(wf.getframerate() or SR)
+            n_ch = int(wf.getnchannels() or 1)
+            raw = wf.readframes(wf.getnframes())
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if n_ch > 1:
+            samples = samples.reshape(-1, n_ch).mean(axis=1)
+        dur_s = len(samples) / max(1, sr)
+        if dur_s < 1.0:
+            return {"has_speech": False, "speech_sec": 0.0, "active_ratio": 0.0, "vocal_ratio": 0.0, "reason": "too_short"}
+
+        frame_n = 1024
+        hop = 512
+        n_frames = 1 + max(0, (len(samples) - frame_n) // hop)
+        if n_frames < 4:
+            return {"has_speech": False, "speech_sec": 0.0, "active_ratio": 0.0, "vocal_ratio": 0.0, "reason": "too_few_frames"}
+        strides = (samples.strides[0] * hop, samples.strides[0])
+        frames = np.lib.stride_tricks.as_strided(samples, shape=(n_frames, frame_n), strides=strides)
+        rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-10)
+        db = 20.0 * np.log10(rms + 1e-6)
+        win = np.hanning(frame_n).astype(np.float32)
+        mag = np.abs(np.fft.rfft(frames * win[None, :], axis=1))
+        freqs = np.fft.rfftfreq(frame_n, d=1.0 / sr)
+        tot_e = np.sum(mag * mag, axis=1) + 1e-9
+        voc_e = np.sum(mag[:, (freqs >= 300.0) & (freqs <= 3400.0)] ** 2, axis=1) / tot_e
+        bass_e = np.sum(mag[:, (freqs >= 20.0) & (freqs <= 180.0)] ** 2, axis=1) / tot_e
+
+        speech_mask = (db >= -40.0) & (voc_e >= 0.34) & (bass_e <= 0.45)
+        speech_frames = int(np.sum(speech_mask))
+        speech_sec = round(speech_frames * hop / sr, 2)
+        active_ratio = round(speech_frames / max(1, n_frames), 3)
+        med_voc = round(float(np.median(voc_e[speech_mask])) if speech_frames > 0 else float(np.median(voc_e)), 3)
+
+        min_sec = min(4.0, max(1.2, dur_s * 0.12))
+        has_speech = bool(speech_sec >= min_sec and med_voc >= 0.34)
+        rsn = "ok" if has_speech else f"low vocal speech ({speech_sec:.1f}s/{dur_s:.0f}s, voc={med_voc:.2f})"
+        return {
+            "has_speech": has_speech,
+            "speech_sec": speech_sec,
+            "active_ratio": active_ratio,
+            "vocal_ratio": med_voc,
+            "reason": rsn,
+        }
+    except Exception:
+        return {"has_speech": True, "speech_sec": 0.0, "active_ratio": 0.0, "vocal_ratio": 0.0, "reason": "check_error"}
+
+
+def is_hallucinated_whisper_seg(
+    text: str,
+    no_speech_prob: float = 0.0,
+    avg_logprob: float = 0.0,
+    compression_ratio: float = 1.0,
+    words: list[dict] | None = None,
+) -> bool:
+    """Rejects Whisper music/lyric/silence hallucinations using confidence + repetition heuristics."""
+    t = str(text or "").strip()
+    if not t:
+        return True
+    if float(no_speech_prob or 0.0) > 0.58:
+        return True
+    if float(avg_logprob or 0.0) < -1.15:
+        return True
+    if float(compression_ratio or 1.0) > 2.2:
+        return True
+    if _MUSIC_OR_BOILERPLATE_RE.search(t):
+        return True
+    toks = re.findall(r"[a-z0-9']+", t.lower())
+    if len(toks) >= 8:
+        if len(set(toks)) <= 3:
+            return True
+        bigrams = [(toks[i], toks[i + 1]) for i in range(len(toks) - 1)]
+        if bigrams and len(set(bigrams)) / len(bigrams) < 0.45:
+            return True
+    if isinstance(words, list) and 0 < len(words) <= 2:
+        probs = [float(w.get("prob", 1.0)) for w in words if "prob" in w]
+        if probs and (sum(probs) / len(probs)) < 0.35:
+            return True
+    return False
+
+
 def _match_sentence_seg(segs: list[dict], target_sentence: str, default_frac: float = 0.65) -> tuple[int, dict | None]:
     clean = [s for s in (segs or []) if str(s.get("text") or "").strip()]
     if not clean:

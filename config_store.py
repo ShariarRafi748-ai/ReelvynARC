@@ -54,6 +54,9 @@ DEFAULT_SETTINGS = {
         "clip_preset": "meme",        # "meme" (DEFAULT) | "highlights" | "clutch"
         "llm_judge_enabled": True,    # Local Qwen2.5-1.5B-Instruct Q4 (auto-fallback to MiniLM)
         "min_funny_score": 6,         # Reject < 6/10 in Meme / Funny preset
+        "include_low_score": False,   # Do NOT export < 6/10 clips unless explicitly checked
+        "analyse_from": "",           # Optional start offset (e.g. "01:00:00" or "3600")
+        "analyse_to": "",             # Optional end offset (e.g. "04:00:00" or "14400")
     },
     "gdrive": {
         "enabled": True,
@@ -189,6 +192,9 @@ def _clamp_settings(cfg: dict) -> dict:
     except (TypeError, ValueError):
         mf = 6
     hum["min_funny_score"] = max(1, min(10, mf))
+    hum["include_low_score"] = bool(hum.get("include_low_score", False))
+    hum["analyse_from"] = str(hum.get("analyse_from", "") or "").strip()[:24]
+    hum["analyse_to"] = str(hum.get("analyse_to", "") or "").strip()[:24]
 
     gd = out["gdrive"]
     gd["enabled"] = bool(gd.get("enabled", True))

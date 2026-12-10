@@ -58,6 +58,7 @@ from arc_engine import (
     build_chat_first_clip_bounds,
     build_joke_clip_bounds,
     canonical_source_id,
+    check_slice_has_speech,
     compute_acoustic_curve,
     compute_batches,
     detect_facecam_yunet,
@@ -68,6 +69,7 @@ from arc_engine import (
     fmt_hms,
     format_why_this_clip,
     generate_hook_title,
+    is_hallucinated_whisper_seg,
     rerank_peaks_with_prompt,
     sample_segment_frames,
     score_virality_v3,
@@ -77,9 +79,13 @@ from arc_engine import (
 from chat_peak_engine import (
     analyze_chat_peaks,
     detect_chat_peaks,
+    fetch_chat_window_innertube,
     fetch_live_chat_replay,
     fetch_youtube_comments_timestamps,
+    init_innertube_chat_session,
     merge_comment_timestamps,
+    parse_time_spec,
+    sample_chat_two_pass,
 )
 from config_store import ConfigStore, DEFAULT_SETTINGS
 from local_humor_judge import LocalHumorJudge, load_humor_cache, save_humor_cache
@@ -242,6 +248,7 @@ S = {
     "log": [], "peaks": [], "peaks_rev": 0, "spare_candidates": [], "clip_prompt": "",
     "cam": None, "cams": [], "cam_conf": 0.0, "cam_fallback": False, "cam_warning": "",
     "chat_status": "idle", "chat_message": "", "chat_peaks": [],
+    "no_funny_found": False, "no_funny_message": "",
     "clips": [], "failed_clips": [],
     "export_summary": {"requested": 0, "succeeded": 0, "failed": 0},
     "active_ai_engine": "Local AI (faster-whisper + MiniLM-L6-v2)",
@@ -1228,39 +1235,56 @@ def transcribe_peak_slice(
         if not ok:
             return [], sl_start, sl_end, False, {}
         audio_humor = analyze_audio_laughter_and_bursts(tmp_wav, slice_start=sl_start)
+        speech_gate = check_slice_has_speech(tmp_wav)
+        audio_humor["speech_gate"] = speech_gate
+        audio_humor["speech_ok"] = bool(speech_gate.get("has_speech", True))
         check_cancel()
-        sgen, _ = wm.transcribe(
-            tmp_wav,
-            language=tx_lang,
-            beam_size=1,
-            best_of=1,
-            vad_filter=True,
-            vad_parameters=dict(min_silence_duration_ms=420),
-            word_timestamps=True,
-            condition_on_previous_text=False,
-        )
-        for s in sgen:
-            check_cancel()
-            if getattr(s, "no_speech_prob", 0.0) > 0.78 or getattr(s, "avg_logprob", 0.0) < -1.65:
-                continue
-            txt = (s.text or "").strip()
-            if not txt:
-                continue
-            words = []
-            for w in (getattr(s, "words", None) or []):
-                wt = (w.word or "").strip()
-                if wt and getattr(w, "probability", 1.0) >= 0.18:
-                    words.append({
-                        "start": round(sl_start + float(w.start), 2),
-                        "end": round(sl_start + float(w.end), 2),
-                        "word": wt,
-                    })
-            segs.append({
-                "start": round(sl_start + float(s.start), 2),
-                "end": round(sl_start + float(s.end), 2),
-                "text": txt,
-                "words": words,
-            })
+        if speech_gate.get("has_speech", True):
+            sgen, _ = wm.transcribe(
+                tmp_wav,
+                language=tx_lang,
+                beam_size=1,
+                best_of=1,
+                vad_filter=True,
+                vad_parameters=dict(min_silence_duration_ms=500, threshold=0.52, min_speech_duration_ms=300),
+                no_speech_threshold=0.60,
+                compression_ratio_threshold=2.2,
+                log_prob_threshold=-1.0,
+                word_timestamps=True,
+                condition_on_previous_text=False,
+            )
+            nsp_vals: list[float] = []
+            for s in sgen:
+                check_cancel()
+                nsp = float(getattr(s, "no_speech_prob", 0.0) or 0.0)
+                alp = float(getattr(s, "avg_logprob", 0.0) or 0.0)
+                cr = float(getattr(s, "compression_ratio", 1.0) or 1.0)
+                txt = (s.text or "").strip()
+                words = []
+                for w in (getattr(s, "words", None) or []):
+                    wt = (w.word or "").strip()
+                    wp = float(getattr(w, "probability", 1.0) or 1.0)
+                    if wt and wp >= 0.22:
+                        words.append({
+                            "start": round(sl_start + float(w.start), 2),
+                            "end": round(sl_start + float(w.end), 2),
+                            "word": wt,
+                            "prob": round(wp, 2),
+                        })
+                if is_hallucinated_whisper_seg(txt, nsp, alp, cr, words):
+                    continue
+                nsp_vals.append(nsp)
+                segs.append({
+                    "start": round(sl_start + float(s.start), 2),
+                    "end": round(sl_start + float(s.end), 2),
+                    "text": txt,
+                    "words": words,
+                    "no_speech_prob": round(nsp, 3),
+                })
+            audio_humor["mean_no_speech_prob"] = round(sum(nsp_vals) / len(nsp_vals), 3) if nsp_vals else 1.0
+            audio_humor["speech_ok"] = bool(len(segs) > 0)
+        else:
+            log(f"  Skipped Whisper @ {fmt_hms(sl_start)}-{fmt_hms(sl_end)} early: {speech_gate.get('reason', 'no speech')}.")
 
         tmp_ck = cache_p + f".{uuid.uuid4().hex[:5]}.tmp"
         try:
@@ -3168,6 +3192,8 @@ def _apply_cancelled_state(sess_state: dict | None, source: str, msg: str, clear
                 spare_candidates=[],
                 chat_peaks=[],
                 chat_message="",
+                no_funny_found=False,
+                no_funny_message="",
                 cam_warning="",
                 preview=False,
                 next_batch=None,
@@ -3359,6 +3385,11 @@ def job_analyze(
             clip_preset = "meme"
         llm_judge_enabled = bool(ef_humor.get("llm_judge_enabled", True))
         min_funny_score = float(ef_humor.get("min_funny_score", 6) or 6)
+        include_low_score = bool(ef_humor.get("include_low_score", False))
+        analyse_from = parse_time_spec(ef_humor.get("analyse_from"))
+        analyse_to = parse_time_spec(ef_humor.get("analyse_to"))
+        if analyse_from is not None and analyse_to is not None and analyse_from >= analyse_to:
+            raise ValueError("'Analyse from' must be earlier than 'Analyse to'.")
         use_multi_cam = bool(all_cfg.get("layout", {}).get("multi_facecam_auto", True)) if multi_cam_auto is None else bool(multi_cam_auto)
         prompt_str = str(clip_prompt or "").strip()[:200]
 
@@ -3373,6 +3404,7 @@ def job_analyze(
                 cam=None, cams=[], cam_conf=0.0, cam_fallback=False, cam_warning="",
                 chat_status="disabled" if not chat_enabled else "idle",
                 chat_message="", chat_peaks=[],
+                no_funny_found=False, no_funny_message="",
                 clips=[], failed_clips=[], export_summary={"requested": 0, "succeeded": 0, "failed": 0},
                 active_ai_engine=_ai_engine_label(ai_cfg), ai_usage={},
                 preview=False, source=source, video_id=extract_youtube_video_id(source) or "",
@@ -3435,78 +3467,141 @@ def job_analyze(
 
         b_obj = sess_state["batches"][b_num - 1]
         b_start, b_end = float(b_obj["start"]), float(b_obj["end"])
-        fetch_start = max(0.0, b_start - (BATCH_OVERLAP_SEC if (batch_mode and b_num > 1) else 0.0))
+        if analyse_from is not None:
+            b_start = max(b_start, min(meta["duration"] - 20.0, analyse_from))
+        if analyse_to is not None:
+            b_end = min(b_end, max(b_start + 30.0, analyse_to))
+        fetch_start = max(0.0, b_start - (BATCH_OVERLAP_SEC if (batch_mode and b_num > 1 and analyse_from is None) else 0.0))
         AUDIO_OFFSET = fetch_start
         sess_dir = STORE.session_dir(source)
         cid = canonical_source_id(source)
         set_stage("Batch preparation", 1, 1, "batch", "batch_prep")
-        log(f"Chat-First Pipeline ({fmt_hms(meta['duration'])}, target {top} clip(s) — transcribing ONLY 90s peak slices)...")
+        range_lbl = f" [{fmt_hms(b_start)}–{fmt_hms(b_end)}]" if (analyse_from is not None or analyse_to is not None) else ""
+        log(f"Chat-First Pipeline ({fmt_hms(meta['duration'])}{range_lbl}, target {top} clip(s) — transcribing ONLY 90s peak slices)...")
 
-        # STEP 1 & STEP 3 (Parallel): Fetch Live Chat Replay (no video/audio) + YouTube Comment Timestamps
+        # STEP 1 & STEP 3 (Parallel): Comments first + Chat Replay (Two-Pass InnerTube for 40m+/ranged streams, never all chat!)
         t_step = time.time()
         yt_vid = meta.get("video_id") or extract_youtube_video_id(source) or ""
         is_yt = bool(is_url(source) and yt_vid)
+        use_two_pass = bool(is_yt and chat_enabled and ((b_end - b_start) >= 2400.0 or analyse_from is not None or analyse_to is not None))
         chat_dl = {"status": "disabled" if not chat_enabled else "unavailable", "messages": [], "status_message": ""}
         comment_ts: list[dict] = []
+        cand_peaks: list[dict] = []
+        two_pass_done = False
 
         if is_yt:
             set_stage("Fetching chat", 0, 1, "messages", "chat", display_name="Fetching chat")
             if chat_enabled:
                 S["chat_status"] = "loading"
-                S["chat_message"] = "Fetching chat replay... 0 messages"
-            log("Stage 3: Fetching Live Chat Replay & scanning top comment timestamps in parallel (no video/audio yet)...")
+                S["chat_message"] = "Sampling long stream chat (Pass 1)..." if use_two_pass else "Fetching chat replay... 0 messages"
 
-            def _on_chat_prog(n_msg: int):
+            def _on_chat_prog(n_msg_or_txt):
                 if S.get("job") == job and S.get("state") == "running" and not S.get("cancel"):
-                    S["chat_message"] = f"Fetching chat replay... {n_msg:,} messages"
-                    S["progress"] = [n_msg, 0, "msgs"]
+                    if isinstance(n_msg_or_txt, str):
+                        S["chat_message"] = n_msg_or_txt
+                    else:
+                        S["chat_message"] = f"Fetching chat replay... {int(n_msg_or_txt):,} messages"
+                        S["progress"] = [int(n_msg_or_txt), 0, "msgs"]
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as io_pool:
-                fut_chat = io_pool.submit(
-                    fetch_live_chat_replay,
-                    src=source, canonical_id=cid, video_id=yt_vid,
-                    has_live_chat=bool(meta.get("has_live_chat", False)),
-                    sess_dir=sess_dir, ytdlp_cmd_fn=ytdlp_cmd, popen_fn=popen,
-                    kill_tree_fn=kill_tree, untrack_fn=untrack, check_cancel_fn=check_cancel,
-                    log_fn=log, progress_cb=_on_chat_prog,
-                ) if chat_enabled else None
-                fut_cmts = io_pool.submit(
-                    fetch_youtube_comments_timestamps,
-                    src=source, canonical_id=cid, video_id=yt_vid, duration=meta["duration"],
-                    sess_dir=sess_dir, ytdlp_cmd_fn=ytdlp_cmd, popen_fn=popen,
-                    kill_tree_fn=kill_tree, untrack_fn=untrack, check_cancel_fn=check_cancel,
-                    log_fn=log,
-                )
-                if fut_chat is not None:
-                    chat_dl = fut_chat.result()
-                comment_ts = fut_cmts.result()
+            if use_two_pass:
+                log("Stage 3: Long-stream Two-Pass InnerTube chat sampling + top comment timestamps in parallel (never downloading all chat)...")
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as io_pool:
+                    fut_cmts = io_pool.submit(
+                        fetch_youtube_comments_timestamps,
+                        src=source, canonical_id=cid, video_id=yt_vid, duration=meta["duration"],
+                        sess_dir=sess_dir, ytdlp_cmd_fn=ytdlp_cmd, popen_fn=popen,
+                        kill_tree_fn=kill_tree, untrack_fn=untrack, check_cancel_fn=check_cancel,
+                        log_fn=log,
+                    )
+                    fut_sess = io_pool.submit(init_innertube_chat_session, yt_vid, check_cancel)
+                    comment_ts = fut_cmts.result()
+                    it_sess = fut_sess.result()
+                check_cancel()
+                timings["chat_comments_sec"] = round(time.time() - t_step, 2)
+                t_an2 = time.time()
+                set_stage("Analysing chat", 0, 1, "regions", "chat", display_name="Sampling chat (Pass 1/2)")
+                if it_sess is not None:
+                    chat_an = sample_chat_two_pass(
+                        duration=meta["duration"],
+                        top_k=top,
+                        analyse_from=b_start,
+                        analyse_to=b_end,
+                        sensitivity=chat_sens,
+                        preset=clip_preset,
+                        comment_timestamps=comment_ts,
+                        session=it_sess,
+                        sess_dir=sess_dir,
+                        video_id=yt_vid,
+                        check_cancel_fn=check_cancel,
+                        log_fn=log,
+                        progress_cb=_on_chat_prog,
+                    )
+                    cand_peaks = chat_an.get("peaks") or []
+                    two_pass_done = True
+                    timings["pass1_sec"] = chat_an.get("pass1_sec", 0.0)
+                    timings["pass2_sec"] = chat_an.get("pass2_sec", 0.0)
+                    timings["pass1_samples"] = chat_an.get("pass1_samples", 0)
+                    timings["pass1_messages"] = chat_an.get("pass1_messages", 0)
+                    timings["pass2_regions"] = chat_an.get("pass2_regions", 0)
+                    timings["pass2_messages"] = chat_an.get("pass2_messages", 0)
+                    chat_dl["message_count"] = chat_an.get("message_count", 0)
+                    S["chat_status"] = chat_an.get("status", "analyzed")
+                    S["chat_message"] = chat_an.get("status_message", "")
+                else:
+                    log("  InnerTube live chat replay unavailable for this stream — falling back to comments + lightweight audio peaks.")
+                    S["chat_status"] = "unavailable"
+                    S["chat_message"] = "Live Chat Replay unavailable — using comments + lightweight audio peaks."
+                    cand_peaks = merge_comment_timestamps([], comment_ts, b_start, b_end)
+                timings["chat_analysis_sec"] = round(time.time() - t_an2, 2)
+            else:
+                log("Stage 3: Fetching Live Chat Replay & scanning top comment timestamps in parallel (no video/audio yet)...")
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as io_pool:
+                    fut_chat = io_pool.submit(
+                        fetch_live_chat_replay,
+                        src=source, canonical_id=cid, video_id=yt_vid,
+                        has_live_chat=bool(meta.get("has_live_chat", False)),
+                        sess_dir=sess_dir, ytdlp_cmd_fn=ytdlp_cmd, popen_fn=popen,
+                        kill_tree_fn=kill_tree, untrack_fn=untrack, check_cancel_fn=check_cancel,
+                        log_fn=log, progress_cb=_on_chat_prog,
+                    ) if chat_enabled else None
+                    fut_cmts = io_pool.submit(
+                        fetch_youtube_comments_timestamps,
+                        src=source, canonical_id=cid, video_id=yt_vid, duration=meta["duration"],
+                        sess_dir=sess_dir, ytdlp_cmd_fn=ytdlp_cmd, popen_fn=popen,
+                        kill_tree_fn=kill_tree, untrack_fn=untrack, check_cancel_fn=check_cancel,
+                        log_fn=log,
+                    )
+                    if fut_chat is not None:
+                        chat_dl = fut_chat.result()
+                    comment_ts = fut_cmts.result()
+                timings["chat_comments_sec"] = round(time.time() - t_step, 2)
         else:
             S["chat_status"] = "unavailable"
             S["chat_message"] = "Local file — using lightweight audio spike scan (no full-video transcription)."
+            timings["chat_comments_sec"] = round(time.time() - t_step, 2)
         check_cancel()
         set_stage("Fetching chat", 1, 1, "messages", "chat")
-        timings["chat_comments_sec"] = round(time.time() - t_step, 2)
 
-        # STEP 2: Chat Analysis in 10s sliding windows (distinct reactors, noise filters, median+MAD, Q&A filter)
-        t_step = time.time()
-        set_stage("Analysing chat", 0, 1, "windows", "chat", display_name="Analysing chat")
-        cand_peaks: list[dict] = []
-        if chat_dl.get("status") == "ok" and chat_dl.get("messages"):
-            chat_an = detect_chat_peaks(
-                chat_dl["messages"], batch_start=b_start, batch_end=b_end,
-                window_sec=10, sensitivity=chat_sens, max_peaks=max(top + 10, 24),
-                preset=clip_preset,
-            )
-            cand_peaks = merge_comment_timestamps(chat_an.get("peaks") or [], comment_ts, b_start, b_end)
-            S["chat_status"] = chat_an.get("status", "analyzed")
-            S["chat_message"] = chat_an.get("status_message", "")
-        else:
-            if chat_enabled and is_yt:
-                S["chat_status"] = chat_dl.get("status", "unavailable")
-                S["chat_message"] = chat_dl.get("status_message", "Live Chat Replay unavailable — using fallback peaks.")
-            cand_peaks = merge_comment_timestamps([], comment_ts, b_start, b_end)
+        # STEP 2: Single-pass Chat Analysis (for <40m streams when two-pass didn't already produce peaks)
+        if not two_pass_done:
+            t_step = time.time()
+            set_stage("Analysing chat", 0, 1, "windows", "chat", display_name="Analysing chat")
+            if chat_dl.get("status") == "ok" and chat_dl.get("messages"):
+                chat_an = detect_chat_peaks(
+                    chat_dl["messages"], batch_start=b_start, batch_end=b_end,
+                    window_sec=10, sensitivity=chat_sens, max_peaks=max(top + 10, 24),
+                    preset=clip_preset,
+                )
+                cand_peaks = merge_comment_timestamps(chat_an.get("peaks") or [], comment_ts, b_start, b_end)
+                S["chat_status"] = chat_an.get("status", "analyzed")
+                S["chat_message"] = chat_an.get("status_message", "")
+            else:
+                if chat_enabled and is_yt:
+                    S["chat_status"] = chat_dl.get("status", "unavailable")
+                    S["chat_message"] = chat_dl.get("status_message", "Live Chat Replay unavailable — using fallback peaks.")
+                cand_peaks = merge_comment_timestamps([], comment_ts, b_start, b_end)
+            timings["chat_analysis_sec"] = round(time.time() - t_step, 2)
         set_stage("Analysing chat", 1, 1, "windows", "chat")
-        timings["chat_analysis_sec"] = round(time.time() - t_step, 2)
 
         # Lightweight acoustic fallback if chat+comment peaks are sparse (<5 candidates) so judge inspects diverse peaks
         feats = None
@@ -3604,6 +3699,7 @@ def job_analyze(
             log(f"Stage 5b: Judging top {len(to_judge)} candidate(s) with {judge_engine} (preset={clip_preset})...")
             funny_pass: list[dict] = []
             funny_rej: list[dict] = []
+            judged_live: list[dict] = []
             try:
                 for c in to_judge:
                     check_cancel()
@@ -3684,6 +3780,11 @@ def job_analyze(
                         funny_pass.append(c)
                     else:
                         funny_rej.append(c)
+                    judged_live.append(c)
+                    judged_live.sort(key=lambda x: (-float(x["funny_score"]), -float(x["score"])))
+                    with STATE_LOCK:
+                        S["peaks"] = [_to_pub_peak_entry(x, r_i) for r_i, x in enumerate(judged_live[:max(top, 3)], 1)]
+                        S["peaks_rev"] = int(S.get("peaks_rev", 0)) + 1
             finally:
                 judge.unload()
             save_humor_cache(sess_dir, cid, h_cache)
@@ -3691,15 +3792,31 @@ def job_analyze(
             for rj in funny_rej:
                 log(f"  [Humor Rejected @ {fmt_hms(rj['start'])}] funny_score={rj['funny_score']}/10 (< {min_funny_score:g}) — {rj['reason']}")
 
+            stop_no_funny = False
             if clip_preset == "meme":
                 if funny_pass:
                     accepted = funny_pass
-                else:
-                    log(f"  WARNING: No candidates reached funny_score >= {min_funny_score:g}/10 — keeping top fallback candidate(s).")
+                    if include_low_score and len(accepted) < top and funny_rej:
+                        funny_rej.sort(key=lambda x: (-float(x["funny_score"]), -float(x["score"])))
+                        for fb_c in funny_rej[: (top - len(accepted))]:
+                            fb_c["reason"] = fb_c["reason"] + " [below 6/10 meme threshold]"
+                            accepted.append(fb_c)
+                elif include_low_score:
+                    log(f"  WARNING: No candidates reached funny_score >= {min_funny_score:g}/10 — exporting top fallback candidate(s) (include_low_score=True).")
                     funny_rej.sort(key=lambda x: (-float(x["funny_score"]), -float(x["score"])))
                     for fb_c in funny_rej[:top]:
                         fb_c["reason"] = fb_c["reason"] + " [below 6/10 meme threshold]"
                     accepted = funny_rej[:top]
+                else:
+                    # PART A.1: Do NOT auto-export < 6/10 clips when include_low_score=False; present top 3 for manual pick
+                    funny_rej.sort(key=lambda x: (-float(x["funny_score"]), -float(x["score"])))
+                    for fb_c in funny_rej[:3]:
+                        fb_c["reason"] = fb_c["reason"] + " [below 6/10 meme threshold]"
+                        if not is_url(source):
+                            fb_c["seg"] = source
+                            fb_c["off"] = fb_c["start"]
+                    accepted = funny_rej[:3]
+                    stop_no_funny = True
             else:
                 accepted = funny_pass + funny_rej
 
@@ -3727,7 +3844,8 @@ def job_analyze(
                     "preset": clip_preset,
                     "judge_engine": judge_engine,
                     "min_funny_score": min_funny_score,
-                    "accepted": [_dbg_row(x) for x in accepted],
+                    "no_funny_found": stop_no_funny,
+                    "accepted": [] if stop_no_funny else [_dbg_row(x) for x in accepted],
                     "rejected": [_dbg_row(x) for x in funny_rej],
                 }
                 with open(os.path.join(sess_dir, "clip_debug.json"), "w", encoding="utf-8") as df:
@@ -3735,10 +3853,11 @@ def job_analyze(
                 if OUT and os.path.isdir(OUT):
                     lines_dbg = [
                         f"Reelvyn ARC Why-This-Clip Debug | video={cid} | preset={clip_preset} | engine={judge_engine}",
-                        "ACCEPTED:",
+                        "ACCEPTED:" if not stop_no_funny else "ACCEPTED: (NONE — no candidate >= 6/10; top 3 listed below for manual pick)",
                     ]
-                    for x in accepted:
-                        lines_dbg.append(f"  [{fmt_hms(x['start'])}-{fmt_hms(x['end'])} | {x['dur']:.1f}s | Score {x['score']}] {x['reason']}")
+                    if not stop_no_funny:
+                        for x in accepted:
+                            lines_dbg.append(f"  [{fmt_hms(x['start'])}-{fmt_hms(x['end'])} | {x['dur']:.1f}s | Score {x['score']}] {x['reason']}")
                     if funny_rej:
                         lines_dbg.append("REJECTED (<6/10):")
                         for x in funny_rej:
@@ -3750,6 +3869,9 @@ def job_analyze(
         elif len(accepted) < top and rejected_reserve:
             rejected_reserve.sort(key=lambda x: -float(x["score"]))
             accepted.extend(rejected_reserve[: (top - len(accepted))])
+            stop_no_funny = False
+        else:
+            stop_no_funny = False
 
         timings["humor_judge_sec"] = round(time.time() - t_hg0, 2)
 
@@ -3776,6 +3898,31 @@ def job_analyze(
 
         for c in accepted:
             c.pop("slice_segs", None)
+        if stop_no_funny:
+            accepted.sort(key=lambda x: (-float(x.get("funny_score", 0.0)), -float(x["score"])))
+            best3 = accepted[:3]
+            plist = [_to_pub_peak_entry(c, rank_i) for rank_i, c in enumerate(best3, 1)]
+            msg_nf = (
+                f"No funny moments found (0 candidate(s) reached {min_funny_score:g}/10). "
+                f"Showing best {len(plist)} candidate(s) below — pick any to render manually."
+            )
+            log(f"Stage 5b: {msg_nf}")
+            S["metrics"]["analysis_sec"] = round(max(0.05, time.time() - t_an_0), 2)
+            S["metrics"]["stage_timings"] = dict(timings)
+            with STATE_LOCK:
+                S["peaks"] = plist
+                S["peaks_rev"] = int(S.get("peaks_rev", 0)) + 1
+                S["clips_target"] = len(plist)
+                S["no_funny_found"] = True
+                S["no_funny_message"] = msg_nf
+                S["phase"] = "review"
+                S["overall_pct"] = 100.0
+                S["eta_sec"] = None
+                S["state"] = "ready"
+            if sess_state is not None and STORE is not None:
+                sess_state["interrupted_stage"] = "review"
+                STORE.save(source, sess_state)
+            return
         accepted.sort(key=lambda x: -float(x["score"]))
         shortlist = accepted[:top]
         set_stage("Contextual analysis", len(shortlist), max(1, len(shortlist)), "peaks", "contextual")
@@ -4122,6 +4269,8 @@ def status():
         log=S["log"], cam=S["cam"], cams=S["cams"], cam_conf=S["cam_conf"],
         cam_fallback=S["cam_fallback"], cam_warning=S["cam_warning"],
         chat_status=S["chat_status"], chat_message=S["chat_message"], chat_peaks=S["chat_peaks"],
+        no_funny_found=bool(S.get("no_funny_found", False)),
+        no_funny_message=str(S.get("no_funny_message", "") or ""),
         peaks_rev=S.get("peaks_rev", 0), clip_prompt=S.get("clip_prompt", ""),
         spare_count=len(S.get("spare_candidates") or []),
         clips=verified_clips, failed_clips=S["failed_clips"],
@@ -4165,7 +4314,21 @@ def _parse_humor_opts(d: dict, fallback_humor: dict | None = None) -> dict:
         raise ValueError("Clip style preset must be meme, highlights, or clutch.")
     llm_on = bool(d.get("llm_judge_enabled", h_def.get("llm_judge_enabled", True)))
     min_f = num(d.get("min_funny_score", h_def.get("min_funny_score", 6)), "Minimum funny score", 0, 10)
-    return {"clip_preset": preset, "llm_judge_enabled": llm_on, "min_funny_score": min_f}
+    inc_low = bool(d.get("include_low_score", h_def.get("include_low_score", False)))
+    af_raw = str(d.get("analyse_from", h_def.get("analyse_from", "")) or "").strip()[:24]
+    at_raw = str(d.get("analyse_to", h_def.get("analyse_to", "")) or "").strip()[:24]
+    af_s = parse_time_spec(af_raw)
+    at_s = parse_time_spec(at_raw)
+    if af_s is not None and at_s is not None and af_s >= at_s:
+        raise ValueError("'Analyse from' must be earlier than 'Analyse to'.")
+    return {
+        "clip_preset": preset,
+        "llm_judge_enabled": llm_on,
+        "min_funny_score": min_f,
+        "include_low_score": inc_low,
+        "analyse_from": af_raw,
+        "analyse_to": at_raw,
+    }
 
 
 def parse_make(d):
@@ -4256,6 +4419,7 @@ def api_analyze():
                 cam=None, cams=[], cam_conf=0.0, cam_fallback=False, cam_warning="",
                 chat_status="disabled" if not chat_cfg["enabled"] else "idle",
                 chat_message="", chat_peaks=[],
+                no_funny_found=False, no_funny_message="",
                 preview=False, next_batch=None, ai_usage={},
                 batch_mode=False, batch_num=1, total_batches=1,
                 batch_range="00:00:00–00:00:00", batches=[],
@@ -4791,6 +4955,21 @@ def api_settings_humor():
             patch["llm_judge_enabled"] = bool(d["llm_judge_enabled"])
         if "min_funny_score" in d:
             patch["min_funny_score"] = num(d["min_funny_score"], "Minimum funny score", 0, 10)
+        if "include_low_score" in d:
+            patch["include_low_score"] = bool(d["include_low_score"])
+        if "analyse_from" in d:
+            af_raw = str(d["analyse_from"] or "").strip()[:24]
+            parse_time_spec(af_raw)
+            patch["analyse_from"] = af_raw
+        if "analyse_to" in d:
+            at_raw = str(d["analyse_to"] or "").strip()[:24]
+            parse_time_spec(at_raw)
+            patch["analyse_to"] = at_raw
+        merged_check = dict(CFG_STORE.load()["humor"], **patch)
+        af_s = parse_time_spec(merged_check.get("analyse_from"))
+        at_s = parse_time_spec(merged_check.get("analyse_to"))
+        if af_s is not None and at_s is not None and af_s >= at_s:
+            raise ValueError("'Analyse from' must be earlier than 'Analyse to'.")
         cfg = CFG_STORE.update_section("humor", patch)["humor"]
         return jsonify(ok=True, humor=cfg)
     except ValueError as e:
@@ -9298,8 +9477,15 @@ span.hist-url { color: var(--sub); }
           </div>
         </section>
 
-        <!-- Batch Gate & Facecam Notices -->
+        <!-- Batch Gate, Humor Threshold & Facecam Notices -->
         <div id="camWarnBanner" class="banner warnbox home-only" style="display:none"></div>
+        <div id="noFunnyBanner" class="banner warnbox home-only" style="display:none">
+          <div>
+            <strong style="font-size:14px;color:var(--warn)">No funny moments found</strong><br>
+            <span id="noFunnyMsg" style="font-size:12.5px;color:var(--ink)"></span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="switchNav('moments')">Pick From Best 3 in Moments →</button>
+        </div>
         <div id="approveBanner" class="banner approve home-only" style="display:none">
           <div>
             <strong id="approveTitle" style="font-size:14.5px;color:var(--teal)">Batch Completed!</strong><br>
@@ -9522,7 +9708,7 @@ span.hist-url { color: var(--sub); }
                 <label class="ctrl" id="batchIdxWrap" style="display:none"><span>Batch # (15h+ only)</span><input type="number" id="batchIdx" value="1" min="1" max="20" step="1"></label>
               </div>
               <div class="cust-box" style="margin-top:12px">
-                <span class="cust-lbl">Clip Style Preset &amp; Local Humor Judge (CPU-Only)</span>
+                <span class="cust-lbl">Clip Style Preset, Stream Range &amp; Local Humor Judge (CPU-Only)</span>
                 <div class="row" style="margin-top:0;align-items:center;gap:14px;flex-wrap:wrap">
                   <label class="ctrl" style="min-width:210px"><span>Clip Style Preset</span>
                     <select id="clipPreset" onchange="saveHumorSettings()">
@@ -9531,9 +9717,21 @@ span.hist-url { color: var(--sub); }
                       <option value="clutch">Clutch / Wins</option>
                     </select>
                   </label>
-                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;align-self:end;padding-bottom:6px">
+                  <label class="ctrl" style="min-width:155px"><span>Analyse from (optional)</span>
+                    <input type="text" id="analyseFrom" placeholder="e.g. 01:00:00" onchange="saveHumorSettings()">
+                  </label>
+                  <label class="ctrl" style="min-width:155px"><span>Analyse to (optional)</span>
+                    <input type="text" id="analyseTo" placeholder="e.g. 04:00:00" onchange="saveHumorSettings()">
+                  </label>
+                </div>
+                <div class="row" style="margin-top:8px;gap:16px;flex-wrap:wrap">
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px">
                     <input type="checkbox" id="llmJudgeEnabled" checked onchange="saveHumorSettings()">
                     Enable Local "Is It Funny" LLM Judge (Qwen2.5-1.5B Q4 · Auto MiniLM Fallback)
+                  </label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px">
+                    <input type="checkbox" id="includeLowScore" onchange="saveHumorSettings()">
+                    Include low-score clips (auto-export even below funny threshold)
                   </label>
                 </div>
               </div>
@@ -10478,15 +10676,25 @@ async function loadHumorSettings() {
     const hu = r.humor || {};
     if ($('clipPreset')) $('clipPreset').value = hu.clip_preset || 'meme';
     if ($('llmJudgeEnabled')) $('llmJudgeEnabled').checked = hu.llm_judge_enabled !== false;
+    if ($('includeLowScore')) $('includeLowScore').checked = !!hu.include_low_score;
+    if ($('analyseFrom')) $('analyseFrom').value = hu.analyse_from || '';
+    if ($('analyseTo')) $('analyseTo').value = hu.analyse_to || '';
   } catch (e) {}
 }
 
 async function saveHumorSettings() {
   try {
-    await J('/api/settings/humor', {
+    const r = await J('/api/settings/humor', {
       clip_preset: $('clipPreset') ? $('clipPreset').value : 'meme',
-      llm_judge_enabled: $('llmJudgeEnabled') ? $('llmJudgeEnabled').checked : true
+      llm_judge_enabled: $('llmJudgeEnabled') ? $('llmJudgeEnabled').checked : true,
+      include_low_score: $('includeLowScore') ? $('includeLowScore').checked : false,
+      analyse_from: $('analyseFrom') ? $('analyseFrom').value.trim() : '',
+      analyse_to: $('analyseTo') ? $('analyseTo').value.trim() : ''
     });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      if (j.error) showGenAlert(j.error);
+    }
   } catch (e) {}
 }
 
@@ -10866,6 +11074,9 @@ async function analyze(resumeFlag) {
       prompt: $('clipPrompt') ? $('clipPrompt').value.trim() : '',
       clip_preset: $('clipPreset') ? $('clipPreset').value : 'meme',
       llm_judge_enabled: $('llmJudgeEnabled') ? $('llmJudgeEnabled').checked : true,
+      include_low_score: $('includeLowScore') ? $('includeLowScore').checked : false,
+      analyse_from: $('analyseFrom') ? $('analyseFrom').value.trim() : '',
+      analyse_to: $('analyseTo') ? $('analyseTo').value.trim() : '',
       credit: $('credit').value, logo_pos: bcfg.branding_mode === 'none' ? 'off' : bcfg.logo_pos,
       logo_w: bcfg.logo_w, branding: bcfg, opts: commonOpts()
     }, chatReqOpts()));
@@ -11982,11 +12193,21 @@ async function poll() {
     $('approveBanner').style.display = 'none';
   }
 
-  if (s.cam_warning) {
-    $('camWarnBanner').style.display = 'flex';
-    $('camWarnBanner').textContent = 'Facecam Notice: ' + s.cam_warning;
-  } else {
-    $('camWarnBanner').style.display = 'none';
+  if ($('camWarnBanner')) {
+    if (s.cam_warning) {
+      $('camWarnBanner').style.display = 'flex';
+      $('camWarnBanner').textContent = 'Facecam Notice: ' + s.cam_warning;
+    } else {
+      $('camWarnBanner').style.display = 'none';
+    }
+  }
+  if ($('noFunnyBanner')) {
+    if (!cancelling && s.no_funny_found && s.state === 'ready') {
+      $('noFunnyBanner').style.display = 'flex';
+      if ($('noFunnyMsg')) $('noFunnyMsg').textContent = s.no_funny_message || 'Best 3 candidates are ready in Moments to render manually.';
+    } else {
+      $('noFunnyBanner').style.display = 'none';
+    }
   }
 
   const pr = s.progress || [0, 0, ''];
@@ -12087,8 +12308,9 @@ async function poll() {
       const laughAudio = p.streamer_laughing ? ` · streamer laughing` : '';
       const spikeMeta = p.spike_mult > 1.1 ? ` · ${p.spike_mult}x spike` : (p.z_score ? ` · z=${p.z_score}` : '');
       const cmtMeta = p.comment_likes > 0 ? ` · 👍 ${p.comment_likes} likes` : '';
+      const chkAttr = s.no_funny_found ? '' : ' checked';
       return `<div class="pk-card${idx === 0 ? ' is-selected' : ''}" onclick="selectPeakCard(this, event)">` +
-      `<input type="checkbox" class="pk" value="${p.i}" checked onchange="updateSelCount()" onclick="event.stopPropagation()">` +
+      `<input type="checkbox" class="pk" value="${p.i}"${chkAttr} onchange="updateSelCount()" onclick="event.stopPropagation()">` +
       `<span class="pk-info"><span class="pk-top"><span class="pk-time">#${p.i} · ${p.hook_title ? escHtml(p.hook_title) : (fm(p.start) + '–' + fm(p.end))}</span><span class="pk-badges"><span class="pk-dur-pill">${fm(p.start)}–${fm(p.end)} (${p.dur}s)</span>${fBadge}<span class="pk-score-badge${scCls}">Score ${p.score}</span></span></span>` +
       `<span class="pk-cat">${p.category}` + (p.reason ? ` · ${escHtml(p.reason)}` : '') + `</span>` +
       `<span class="pk-sc">Hook ${p.hook_score} · Flow ${p.flow_score} · Meaning ${p.value_score}${reactMeta}${laughAudio}${spikeMeta}${cmtMeta}</span>` +

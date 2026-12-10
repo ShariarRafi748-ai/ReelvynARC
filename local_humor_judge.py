@@ -3,11 +3,18 @@ Uses a compact quantized local GGUF LLM (Qwen2.5-1.5B-Instruct Q4 via llama-cpp-
 on top ~8 candidate transcripts, with automatic offline MiniLM-L6-v2 fallback when unavailable."""
 from __future__ import annotations
 
+import ctypes
 import gc
+import importlib.util
 import json
 import os
 import re
+import socket
+import subprocess
+import time
+import urllib.request
 import uuid
+import zipfile
 
 import numpy as np
 
@@ -23,6 +30,8 @@ from arc_engine import (
 
 LLM_REPO_ID = "Qwen/Qwen2.5-1.5B-Instruct-GGUF"
 LLM_FILENAME = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+LLAMA_SERVER_URL = "https://github.com/ggml-org/llama.cpp/releases/download/b13132/llama-b13132-bin-win-cpu-x64.zip"
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 MEME_POS_PROTOS = [
     "Hilarious joke with a sharp setup and an unexpected punchline that makes everyone burst out laughing.",
@@ -232,9 +241,44 @@ def judge_with_minilm(
     }
 
 
+_DLL_DIR_HANDLES: list = []
+_LLAMA_DLLS_PREPARED = False
+
+
+def _prepare_windows_llama_dlls() -> None:
+    """Workaround for llama-cpp-python on Windows: its loader passes winmode=ctypes.RTLD_GLOBAL (0)
+    which ignores os.add_dll_directory() for transitive ggml DLLs unless preloaded with default CDLL."""
+    global _LLAMA_DLLS_PREPARED
+    if _LLAMA_DLLS_PREPARED or os.name != "nt":
+        _LLAMA_DLLS_PREPARED = True
+        return
+    try:
+        spec = importlib.util.find_spec("llama_cpp")
+        if not spec or not spec.submodule_search_locations:
+            return
+        pkg_dir = list(spec.submodule_search_locations)[0]
+        lib_dir = os.path.join(pkg_dir, "lib")
+        if not os.path.isdir(lib_dir):
+            return
+        try:
+            _DLL_DIR_HANDLES.append(os.add_dll_directory(lib_dir))
+        except Exception:
+            pass
+        cur_path = os.environ.get("PATH", "")
+        if lib_dir.lower() not in cur_path.lower():
+            os.environ["PATH"] = lib_dir + os.pathsep + cur_path
+        for dep in ("ggml-base.dll", "ggml-cpu.dll", "ggml.dll"):
+            dp = os.path.join(lib_dir, dep)
+            if os.path.isfile(dp):
+                ctypes.CDLL(dp)
+        _LLAMA_DLLS_PREPARED = True
+    except Exception:
+        pass
+
+
 class LocalHumorJudge:
-    """Runs Qwen2.5-1.5B-Instruct Q4 (CPU llama-cpp-python) on top ~8 candidate clips sequentially,
-    falling back gracefully to offline MiniLM when llama-cpp-python or the GGUF model is unavailable."""
+    """Runs Qwen2.5-1.5B-Instruct Q4 (CPU llama-server.exe subprocess, with optional llama-cpp-python)
+    on top ~8 candidate clips sequentially, falling back gracefully to offline MiniLM when unavailable."""
 
     def __init__(self, models_dir: str, enabled: bool = True, allow_download: bool = True, log_fn=None):
         self.models_dir = models_dir
@@ -242,7 +286,50 @@ class LocalHumorJudge:
         self.allow_download = bool(allow_download)
         self.log_fn = log_fn
         self._llm = None
+        self._server_proc = None
+        self._server_port = 0
         self.engine_name = "minilm_fallback"
+
+    def _find_or_download_llama_server(self) -> str | None:
+        bin_dir = os.path.join(self.models_dir, "llm", "llama_bin")
+        exe_path = os.path.join(bin_dir, "llama-server.exe")
+        if os.path.isfile(exe_path) and os.path.getsize(exe_path) > 4_000:
+            return exe_path
+        if not self.allow_download or os.name != "nt":
+            return None
+        tmp_zip = os.path.join(bin_dir, f"llama_cpu_{uuid.uuid4().hex[:6]}.zip")
+        try:
+            os.makedirs(bin_dir, exist_ok=True)
+            if self.log_fn:
+                self.log_fn("  Downloading one-time local CPU llama-server runtime (b13132)...")
+            req = urllib.request.Request(LLAMA_SERVER_URL, headers={"User-Agent": "ReelvynARC/1.1"})
+            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_zip, "wb") as out_f:
+                while True:
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    base = os.path.basename(info.filename)
+                    if not base or not base.lower().endswith((".exe", ".dll")):
+                        continue
+                    dest = os.path.join(bin_dir, base)
+                    with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
+                        dst_f.write(src_f.read())
+            return exe_path if os.path.isfile(exe_path) and os.path.getsize(exe_path) > 4_000 else None
+        except Exception as exc:
+            if self.log_fn:
+                self.log_fn(f"  llama-server download skipped ({exc}) — trying fallback runtime.")
+            return None
+        finally:
+            if os.path.isfile(tmp_zip):
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
 
     def _find_or_download_gguf(self) -> str | None:
         llm_dir = os.path.join(self.models_dir, "llm")
@@ -267,18 +354,69 @@ class LocalHumorJudge:
         if not self.enabled:
             self.engine_name = "minilm_fallback"
             return False, self.engine_name
-        try:
-            from llama_cpp import Llama
-        except Exception:
-            self.engine_name = "minilm_fallback"
-            return False, self.engine_name
 
         gguf = self._find_or_download_gguf()
         if not gguf:
             self.engine_name = "minilm_fallback"
             return False, self.engine_name
 
+        # Priority 1: standalone llama.cpp CPU release (llama-server.exe)
+        srv_exe = self._find_or_download_llama_server()
+        if srv_exe:
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.bind(("127.0.0.1", 0))
+                port = int(sock.getsockname()[1])
+                sock.close()
+                cmd = [
+                    srv_exe,
+                    "-m", gguf,
+                    "--host", "127.0.0.1",
+                    "--port", str(port),
+                    "-c", "1536",
+                    "-t", "4",
+                    "-b", "256",
+                    "--log-disable",
+                ]
+                cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                self._server_proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=cflags,
+                    cwd=os.path.dirname(srv_exe),
+                )
+                t_dead = time.monotonic() + 35.0
+                health_url = f"http://127.0.0.1:{port}/health"
+                ready = False
+                while time.monotonic() < t_dead:
+                    if self._server_proc.poll() is not None:
+                        break
+                    try:
+                        with _LOCAL_OPENER.open(health_url, timeout=1.2) as r:
+                            if r.status == 200:
+                                ready = True
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.4)
+                if ready:
+                    self._server_port = port
+                    self.engine_name = f"llama-server:{LLM_FILENAME}"
+                    if self.log_fn:
+                        self.log_fn(f"  Loaded Local Humor Judge ({self.engine_name}, CPU INT4).")
+                    return True, self.engine_name
+                if self.log_fn:
+                    self.log_fn("  llama-server failed health check — falling back.")
+            except Exception as exc:
+                if self.log_fn:
+                    self.log_fn(f"  llama-server launch error ({exc}) — falling back.")
+            self.unload()
+
+        # Priority 2: optional in-process llama-cpp-python if installed
+        _prepare_windows_llama_dlls()
         try:
+            from llama_cpp import Llama
             self._llm = Llama(
                 model_path=gguf,
                 n_ctx=1536,
@@ -294,7 +432,7 @@ class LocalHumorJudge:
             self._llm = None
             self.engine_name = "minilm_fallback"
             if self.log_fn:
-                self.log_fn(f"  Local LLM init failed ({exc}) — falling back to MiniLM.")
+                self.log_fn(f"  Local LLM unavailable ({exc}) — falling back to MiniLM.")
             return False, self.engine_name
 
     def judge_candidate(
@@ -305,7 +443,7 @@ class LocalHumorJudge:
         preset: str = "meme",
         minilm: MiniLMSemanticScorer | None = None,
     ) -> dict:
-        if self._llm is None:
+        if self._server_port <= 0 and self._llm is None:
             return judge_with_minilm(
                 segs,
                 chat_laughter_cnt=chat_laughter_cnt,
@@ -336,21 +474,41 @@ class LocalHumorJudge:
             f"Transcript:\n{lines[:1800]}"
         )
         try:
-            resp = self._llm.create_chat_completion(
-                messages=[
-                    {"role": "system", "content": sys_msg},
-                    {"role": "user", "content": ctx_notes},
-                ],
-                temperature=0.1,
-                max_tokens=220,
-            )
+            msgs = [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": ctx_notes},
+            ]
+            if self._server_port > 0:
+                body = json.dumps({
+                    "messages": msgs,
+                    "temperature": 0.1,
+                    "max_tokens": 220,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{self._server_port}/v1/chat/completions",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with _LOCAL_OPENER.open(req, timeout=45) as r:
+                    resp = json.loads(r.read().decode("utf-8"))
+            else:
+                resp = self._llm.create_chat_completion(
+                    messages=msgs,
+                    temperature=0.1,
+                    max_tokens=220,
+                )
             raw = resp["choices"][0]["message"]["content"]
             parsed = _extract_json_obj(raw)
             if not parsed:
                 return judge_with_minilm(segs, chat_laughter_cnt, audio_info, preset, minilm=minilm)
             f_sc = max(0.0, min(10.0, float(parsed.get("funny_score", 0))))
-            punch = str(parsed.get("punchline_sentence") or "").strip()
-            setup = str(parsed.get("setup_sentence") or "").strip()
+            punch = re.sub(r"^\[\d+(?:\.\d+)?s\]\s*", "", str(parsed.get("punchline_sentence") or "").strip())
+            setup = re.sub(r"^\[\d+(?:\.\d+)?s\]\s*", "", str(parsed.get("setup_sentence") or "").strip())
+            if punch.lower().startswith("exact quote"):
+                punch = ""
+            if setup.lower().startswith("exact setup quote"):
+                setup = ""
             if not punch or len(punch.split()) < 2:
                 punch, setup_fb = _pick_punchline_and_setup(segs, audio_info=audio_info, minilm=minilm)
                 setup = setup or setup_fb
@@ -367,6 +525,17 @@ class LocalHumorJudge:
             return judge_with_minilm(segs, chat_laughter_cnt, audio_info, preset, minilm=minilm)
 
     def unload(self):
+        if self._server_proc is not None:
+            try:
+                self._server_proc.terminate()
+                self._server_proc.wait(timeout=4)
+            except Exception:
+                try:
+                    self._server_proc.kill()
+                except Exception:
+                    pass
+            self._server_proc = None
+        self._server_port = 0
         if self._llm is not None:
             try:
                 del self._llm

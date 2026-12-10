@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import json
 import math
 import os
 import re
 import subprocess
 import time
+import urllib.request
 import uuid
 
 import numpy as np
@@ -71,6 +73,11 @@ KNOWN_BOT_NAMES = frozenset({
 })
 
 COMMENT_TS_RE = re.compile(r"(?<!\d)(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?!\d)")
+COMMENT_LAUGH_RE = re.compile(
+    r"\b(lmao+|lmfao+|lol+|kekw|lulw?|omegalul|ha(?:ha)+|dead|bro|i'?m crying|im crying|"
+    r"funn(?:y|iest)|hilarious|no way|clip)\b|[😂🤣💀😭]",
+    re.I,
+)
 
 SENSITIVITY_PRESETS = {
     "low": {"z_thresh": 3.4, "min_reactors": 5, "scale": 0.92},
@@ -1267,7 +1274,12 @@ def merge_comment_timestamps(
         t_c = float(ct["t"])
         likes = int(ct.get("total_likes") or 0)
         cnt = int(ct.get("comment_count") or 1)
-        boost_val = round(min(18.0, 4.0 + math.log1p(max(0, likes)) * 2.2 + (cnt - 1) * 1.8), 2)
+        sample_txt = str(ct.get("sample_text") or "")
+        has_laugh_cmt = bool(COMMENT_LAUGH_RE.search(sample_txt))
+        boost_val = round(
+            min(20.0, 4.0 + math.log1p(max(0, likes)) * 2.2 + (cnt - 1) * 1.8 + (4.5 if has_laugh_cmt else 0.0)),
+            2,
+        )
 
         best_match = None
         best_dist = 31.0
@@ -1282,32 +1294,535 @@ def merge_comment_timestamps(
             best_match["comment_boost"] = round(float(best_match.get("comment_boost", 0.0)) + boost_val, 2)
             best_match["chat_score"] = round(min(99.9, float(best_match.get("chat_score", 0.0)) + boost_val), 1)
             best_match["z_score"] = round(float(best_match.get("z_score", 0.0)) + boost_val * 0.12, 2)
-            if ct.get("sample_text"):
-                best_match["comment_sample"] = ct["sample_text"]
+            if has_laugh_cmt:
+                best_match["laughter_reactors"] = max(3, int(best_match.get("laughter_reactors", 0)) + 2)
+            if sample_txt:
+                best_match["comment_sample"] = sample_txt
         else:
-            # Promote strongly liked standalone timestamp (even with no chat peak)
-            if (likes >= 10 or cnt >= 2) and all(abs(float(pk["t"]) - t_c) >= nms_gap_sec for pk in peaks + standalone_adds):
+            # Promote strongly liked or humor-cue standalone timestamp (even if Pass 1 missed it)
+            if (likes >= 10 or cnt >= 2 or (has_laugh_cmt and likes >= 2)) and all(
+                abs(float(pk["t"]) - t_c) >= nms_gap_sec for pk in peaks + standalone_adds
+            ):
                 standalone_adds.append({
                     "t": round(t_c, 2),
                     "window_start": round(max(batch_start, t_c - 15.0), 2),
                     "window_end": round(min(batch_end, t_c + 10.0), 2),
-                    "chat_score": round(min(92.0, 45.0 + boost_val * 1.8), 1),
+                    "chat_score": round(min(94.0, 45.0 + boost_val * 1.8), 1),
                     "chat_pts": round(min(18.0, 8.0 + boost_val * 0.5), 2),
-                    "distinct_reactors": 0,
+                    "distinct_reactors": 2 if has_laugh_cmt else 0,
+                    "laughter_reactors": 3 if has_laugh_cmt else 0,
+                    "hype_reactors": 0,
+                    "weighted_chat_score": round(boost_val, 2),
                     "msg_count_win": 0,
                     "z_score": round(2.2 + boost_val * 0.15, 2),
                     "spike_mult": 1.0,
                     "msg_rate": 0.0,
                     "baseline_rate": 0.0,
                     "surge_ratio": 1.0,
-                    "dominant_kind": "comment_timestamp",
-                    "reactions": ["Liked Timestamp"],
+                    "dominant_kind": "laugh" if has_laugh_cmt else "comment_timestamp",
+                    "reactions": ["Liked Laugh Cue" if has_laugh_cmt else "Liked Timestamp"],
                     "comment_likes": likes,
                     "comment_boost": boost_val,
-                    "comment_sample": ct.get("sample_text", ""),
+                    "comment_sample": sample_txt,
                     "origin": "comment_timestamp",
                 })
 
     combined = peaks + standalone_adds
-    combined.sort(key=lambda x: (float(x.get("chat_score", 0.0)) + float(x.get("comment_boost", 0.0))), reverse=True)
+    combined.sort(
+        key=lambda x: (
+            float(x.get("chat_score", 0.0))
+            + float(x.get("laughter_reactors", 0)) * 0.8
+            + float(x.get("comment_boost", 0.0)) * 0.25
+        ),
+        reverse=True,
+    )
     return combined
+
+
+# ---------------- Long-Stream Two-Pass InnerTube Chat Sampling ----------------
+_IT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+
+def parse_time_spec(raw) -> float | None:
+    """Parses '', seconds ('3600'), 'MM:SS', or 'HH:MM:SS' into float seconds or None."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return float(s)
+    parts = s.split(":")
+    if 2 <= len(parts) <= 3 and all(re.fullmatch(r"\d+(?:\.\d+)?", p.strip()) for p in parts):
+        nums = [float(p.strip()) for p in parts]
+        if len(nums) == 2:
+            return nums[0] * 60.0 + nums[1]
+        return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+    raise ValueError(f"Invalid time format '{s}' (use HH:MM:SS, MM:SS, or seconds).")
+
+
+def init_innertube_chat_session(video_id: str, check_cancel_fn=None) -> dict | None:
+    """Fetches initial InnerTube API key & liveChatRenderer continuation token (no full chat download)."""
+    vid = str(video_id or "").strip()
+    if not vid:
+        return None
+    if check_cancel_fn:
+        check_cancel_fn()
+    try:
+        req = urllib.request.Request(
+            f"https://www.youtube.com/watch?v={vid}",
+            headers={"User-Agent": _IT_UA, "Accept-Language": "en-US,en;q=0.9"},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+    if check_cancel_fn:
+        check_cancel_fn()
+    ak_m = re.search(r'"INNERTUBE_API_KEY":"([^"]+)"', html)
+    cv_m = re.search(r'"INNERTUBE_CLIENT_VERSION":"([^"]+)"', html)
+    lc_m = re.search(r'"liveChatRenderer":\{', html)
+    if not (ak_m and lc_m):
+        return None
+    chunk = html[lc_m.start() : lc_m.start() + 10000]
+    tok_m = re.search(r'"continuation":"([^"]+)"', chunk)
+    if not tok_m:
+        return None
+    dur_m = re.search(r'"lengthSeconds":"(\d+)"', html)
+    return {
+        "video_id": vid,
+        "api_key": ak_m.group(1),
+        "client_version": cv_m.group(1) if cv_m else "2.20240701.00.00",
+        "continuation": tok_m.group(1),
+        "duration": int(dur_m.group(1)) if dur_m else 0,
+    }
+
+
+def _parse_innertube_actions(acts: list[dict], start_sec: float, end_sec: float) -> tuple[list[dict], float]:
+    out: list[dict] = []
+    max_seen = 0.0
+    for act in (acts or []):
+        r = act.get("replayChatItemAction") if isinstance(act, dict) else None
+        if not isinstance(r, dict):
+            continue
+        ms_raw = r.get("videoOffsetTimeMsec")
+        if ms_raw is None:
+            continue
+        try:
+            t_s = float(ms_raw) / 1000.0
+        except (TypeError, ValueError):
+            continue
+        if t_s > max_seen:
+            max_seen = t_s
+        if t_s < start_sec - 5.0 or t_s > end_sec + 2.0:
+            continue
+        for sub in (r.get("actions") or []):
+            if not isinstance(sub, dict):
+                continue
+            item = (sub.get("addChatItemAction") or {}).get("item")
+            if not isinstance(item, dict):
+                continue
+            rec = None
+            if "liveChatTextMessageRenderer" in item:
+                rec = _extract_renderer_msg(item["liveChatTextMessageRenderer"], is_paid=False)
+            elif "liveChatPaidMessageRenderer" in item:
+                rec = _extract_renderer_msg(item["liveChatPaidMessageRenderer"], is_paid=True)
+            elif "liveChatMembershipItemRenderer" in item:
+                rec = _extract_renderer_msg(item["liveChatMembershipItemRenderer"], is_paid=True)
+                rec["is_membership_event"] = True
+            if rec:
+                rec["t"] = round(t_s, 3)
+                out.append(rec)
+    return out, max_seen
+
+
+def fetch_chat_window_innertube(
+    session: dict,
+    start_sec: float,
+    end_sec: float,
+    sess_dir: str = "",
+    video_id: str = "",
+    max_pages: int = 40,
+    check_cancel_fn=None,
+) -> list[dict]:
+    """Seeks directly to `start_sec` via InnerTube playerOffsetMs and fetches chat up to `end_sec`.
+    Cached on disk per (video_id, start_sec, end_sec)."""
+    s0 = max(0.0, float(start_sec))
+    e0 = max(s0 + 10.0, float(end_sec))
+    vid = video_id or str((session or {}).get("video_id") or "")
+    cache_p = ""
+    if sess_dir and vid:
+        wdir = os.path.join(sess_dir, "chat_windows")
+        os.makedirs(wdir, exist_ok=True)
+        cache_p = os.path.join(wdir, f"win_{int(round(s0))}_{int(round(e0))}.json")
+        if os.path.isfile(cache_p):
+            try:
+                with open(cache_p, "r", encoding="utf-8") as f:
+                    cd = json.load(f)
+                if (
+                    isinstance(cd, dict)
+                    and cd.get("parser_version") == PARSER_VERSION
+                    and cd.get("video_id") == vid
+                    and isinstance(cd.get("messages"), list)
+                ):
+                    return cd["messages"]
+            except Exception:
+                pass
+
+    if not session or not session.get("api_key") or not session.get("continuation"):
+        return []
+
+    url = f"https://www.youtube.com/youtubei/v1/live_chat/get_live_chat_replay?key={session['api_key']}"
+    cur_tok = session["continuation"]
+    first = True
+    msgs: list[dict] = []
+    seen_last_tok = ""
+    for _ in range(max(1, int(max_pages))):
+        if check_cancel_fn:
+            check_cancel_fn()
+        payload: dict = {
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": session.get("client_version", "2.20240701.00.00"),
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+            "continuation": cur_tok,
+        }
+        if first:
+            payload["currentPlayerState"] = {"playerOffsetMs": str(int(s0 * 1000))}
+            first = False
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": _IT_UA},
+            )
+            with urllib.request.urlopen(req, timeout=18) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        except Exception:
+            break
+
+        lcc = (data.get("continuationContents") or {}).get("liveChatContinuation") or {}
+        acts = lcc.get("actions") or []
+        page_msgs, max_t = _parse_innertube_actions(acts, s0, e0)
+        msgs.extend(page_msgs)
+
+        nxt = None
+        for c in (lcc.get("continuations") or []):
+            if isinstance(c, dict) and "liveChatReplayContinuationData" in c:
+                nxt = c["liveChatReplayContinuationData"].get("continuation")
+                break
+        if not nxt or nxt == seen_last_tok or max_t >= e0:
+            break
+        seen_last_tok = cur_tok
+        cur_tok = nxt
+
+    msgs.sort(key=lambda m: float(m.get("t", 0.0)))
+    if cache_p:
+        tmp_p = f"{cache_p}.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            with open(tmp_p, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"parser_version": PARSER_VERSION, "video_id": vid, "start": s0, "end": e0, "messages": msgs},
+                    f,
+                    ensure_ascii=False,
+                )
+            os.replace(tmp_p, cache_p)
+        except Exception:
+            if os.path.isfile(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except OSError:
+                    pass
+    return msgs
+
+
+def score_chat_sample_window(messages: list[dict], win_start: float, win_end: float) -> dict:
+    """Scores one Pass-1 sample window (~60s) primarily by DISTINCT LAUGHTER users per minute."""
+    dur_min = max(0.25, (float(win_end) - float(win_start)) / 60.0)
+    timer_bots = _detect_timer_repeat_authors(messages)
+    laugh_authors: set[str] = set()
+    fail_authors: set[str] = set()
+    hype_authors: set[str] = set()
+    all_reactors: set[str] = set()
+    raw_valid = 0
+
+    for m in messages:
+        if m.get("is_owner") or m.get("is_mod") or _is_bot_message(m, timer_bots):
+            continue
+        if _is_greeting_or_sub_msg(m):
+            continue
+        raw_valid += 1
+        ak = _norm_author_key(m)
+        is_react, tags, _, _ = _classify_reaction(m, preset="meme")
+        if not is_react:
+            continue
+        all_reactors.add(ak)
+        if "laugh" in tags:
+            laugh_authors.add(ak)
+        elif "fail" in tags:
+            fail_authors.add(ak)
+        elif "hype" in tags:
+            hype_authors.add(ak)
+
+    # Drop windows dominated by non-funny sub/raid/dono chatter
+    if _is_non_funny_event_burst(messages, messages, win_start, win_end):
+        laugh_authors.clear()
+        all_reactors.clear()
+
+    l_cnt = len(laugh_authors)
+    f_cnt = len(fail_authors)
+    h_cnt = len(hype_authors)
+    l_rate = l_cnt / dur_min
+    weighted = l_cnt * 2.0 + f_cnt * 1.1 + h_cnt * 0.25
+    return {
+        "win_start": round(float(win_start), 1),
+        "win_end": round(float(win_end), 1),
+        "t_center": round((float(win_start) + float(win_end)) * 0.5, 1),
+        "msg_count": len(messages),
+        "valid_msg_count": raw_valid,
+        "laughter_users": l_cnt,
+        "fail_users": f_cnt,
+        "hype_users": h_cnt,
+        "distinct_reactors": len(all_reactors),
+        "laughter_rate_per_min": round(l_rate, 2),
+        "weighted_score": round(weighted, 2),
+    }
+
+
+def sample_chat_two_pass(
+    duration: float,
+    top_k: int = 5,
+    analyse_from: float | None = None,
+    analyse_to: float | None = None,
+    sensitivity: str = "medium",
+    preset: str = "meme",
+    comment_timestamps: list[dict] | None = None,
+    session: dict | None = None,
+    fetch_window_fn=None,
+    sess_dir: str = "",
+    video_id: str = "",
+    check_cancel_fn=None,
+    log_fn=None,
+    progress_cb=None,
+) -> dict:
+    """Two-pass InnerTube chat sampling for 5-10+ hour streams without ever downloading full chat:
+    PASS 1: 60s samples every ~10 min (3-4 parallel workers) ranked by laughter rate vs median+MAD.
+    PASS 2: Full ~7-min chat windows on hottest ~2x regions + comment laugh cues -> detect_chat_peaks()."""
+    dur = max(60.0, float(duration or 0.0))
+    skip_intro = 300.0 if (analyse_from is None and dur > 900.0) else 0.0
+    scan_start = max(skip_intro, float(analyse_from) if analyse_from is not None else 0.0)
+    scan_end = min(dur - 5.0, float(analyse_to) if analyse_to is not None else dur)
+    if scan_end <= scan_start + 30.0:
+        scan_start = max(0.0, float(analyse_from or 0.0))
+        scan_end = max(scan_start + 60.0, float(analyse_to or dur))
+    span = scan_end - scan_start
+
+    if fetch_window_fn is None:
+        if session is None:
+            return {"status": "unavailable", "status_message": "InnerTube chat session unavailable.", "peaks": []}
+
+        def _default_fetch(ws: float, we: float) -> list[dict]:
+            return fetch_chat_window_innertube(
+                session, ws, we, sess_dir=sess_dir, video_id=video_id,
+                max_pages=22 if (we - ws) <= 90.0 else 45,
+                check_cancel_fn=check_cancel_fn,
+            )
+
+        fetch_window_fn = _default_fetch
+
+    # Choose sampling cadence: every ~10 min on long streams (2h+), finer on shorter spans (>= 8 samples)
+    sample_len = 60.0
+    step_sec = 600.0 if span >= 7200.0 else (300.0 if span >= 2400.0 else max(120.0, span / 10.0))
+    grid: list[tuple[float, float]] = []
+    t_cur = scan_start
+    while t_cur + 25.0 < scan_end and len(grid) < 72:
+        ws = round(t_cur, 1)
+        we = round(min(scan_end, ws + sample_len), 1)
+        grid.append((ws, we))
+        t_cur += step_sec
+
+    if log_fn:
+        log_fn(f"  Pass 1: Sampling {len(grid)} × 60s chat windows across [{scan_start/60:.1f}m–{scan_end/60:.1f}m] (4 workers)...")
+
+    t_p1 = time.time()
+    p1_stats: list[dict] = []
+    p1_msg_total = 0
+
+    def _run_p1(pair: tuple[float, float]) -> dict:
+        if check_cancel_fn:
+            check_cancel_fn()
+        ws, we = pair
+        msgs = fetch_window_fn(ws, we)
+        st = score_chat_sample_window(msgs, ws, we)
+        return st
+
+    done_p1 = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_run_p1, pair) for pair in grid]
+        for fut in concurrent.futures.as_completed(futs):
+            if check_cancel_fn:
+                check_cancel_fn()
+            st = fut.result()
+            p1_stats.append(st)
+            p1_msg_total += int(st.get("msg_count", 0))
+            done_p1 += 1
+            if progress_cb:
+                try:
+                    progress_cb(f"Pass 1 sampling chat {done_p1}/{len(grid)} ({p1_msg_total:,} msgs)")
+                except Exception:
+                    pass
+
+    p1_stats.sort(key=lambda x: x["t_center"])
+    pass1_sec = round(time.time() - t_p1, 2)
+
+    # Rank Pass-1 windows against stream median + MAD laughter rate
+    rates = np.array([float(s["laughter_rate_per_min"]) for s in p1_stats], dtype=np.float32) if p1_stats else np.zeros(0)
+    if len(rates) > 0:
+        med_r = float(np.median(rates))
+        mad_r = float(np.median(np.abs(rates - med_r)))
+        sigma_r = max(1.5, med_r * 0.25, 1.4826 * mad_r)
+        for st in p1_stats:
+            st["z_rate"] = round((float(st["laughter_rate_per_min"]) - med_r) / sigma_r, 2)
+    else:
+        med_r = 0.0
+
+    # Target ~2x requested clips in Pass 2 (capped sensible [4, 10])
+    hot_cap = max(4, min(10, int(top_k) * 2))
+    ranked_p1 = sorted(
+        p1_stats,
+        key=lambda s: (float(s["laughter_users"]), float(s.get("z_rate", 0.0)), float(s["weighted_score"])),
+        reverse=True,
+    )
+    hot_centers: list[dict] = []
+    for st in ranked_p1:
+        if st["laughter_users"] < 1 and st["distinct_reactors"] < 2:
+            continue
+        tc = float(st["t_center"])
+        if all(abs(tc - float(hc["t"])) >= 420.0 for hc in hot_centers):
+            hot_centers.append({"t": tc, "source": "pass1", "laughter_users": st["laughter_users"], "z_rate": st.get("z_rate", 0.0)})
+        if len(hot_centers) >= hot_cap:
+            break
+
+    # Inject strong/laughing liked comment timestamps even if Pass 1's 10-min grid missed them
+    for ct in (comment_timestamps or []):
+        tc = float(ct.get("t", -1.0))
+        if tc < scan_start or tc > scan_end:
+            continue
+        likes = int(ct.get("total_likes") or 0)
+        has_laugh_c = bool(COMMENT_LAUGH_RE.search(str(ct.get("sample_text") or "")))
+        if (has_laugh_c or likes >= 15) and all(abs(tc - float(hc["t"])) >= 240.0 for hc in hot_centers):
+            hot_centers.append({"t": tc, "source": "comment", "laughter_users": 0, "likes": likes})
+        if len(hot_centers) >= hot_cap + 2:
+            break
+
+    if not hot_centers:
+        return {
+            "status": "low_activity",
+            "status_message": f"Pass 1 sampled {len(grid)} regions ({p1_msg_total:,} msgs) — no laughter spikes found.",
+            "message_count": p1_msg_total,
+            "pass1_samples": len(grid),
+            "pass1_messages": p1_msg_total,
+            "pass2_regions": 0,
+            "pass2_messages": 0,
+            "hot_regions": [],
+            "pass1_sec": pass1_sec,
+            "pass2_sec": 0.0,
+            "peaks": [],
+        }
+
+    if log_fn:
+        centers_lbl = ", ".join(f"{int(h['t']//3600):02d}:{int((h['t']%3600)//60):02d}m" for h in hot_centers[:6])
+        log_fn(f"  Pass 2: Fetching 7-min chat windows for {len(hot_centers)} hot region(s) ({centers_lbl})...")
+
+    # PASS 2: fetch full ~7-min window around each hot center (3 parallel workers) and run detect_chat_peaks
+    t_p2 = time.time()
+    p2_peaks: list[dict] = []
+    p2_msg_total = 0
+
+    def _run_p2(hc: dict) -> tuple[int, list[dict]]:
+        if check_cancel_fn:
+            check_cancel_fn()
+        tc = float(hc["t"])
+        ws = max(scan_start, tc - 240.0)
+        we = min(scan_end, tc + 180.0)
+        msgs = fetch_window_fn(ws, we)
+        if not msgs:
+            return 0, []
+        det = detect_chat_peaks(
+            msgs, batch_start=ws, batch_end=we,
+            window_sec=10, sensitivity=sensitivity,
+            max_peaks=4, nms_gap_sec=75.0,
+            ignore_first_sec=0.0 if ws >= 250.0 else 250.0,
+            preset=preset,
+        )
+        return len(msgs), det.get("peaks") or []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futs2 = [pool.submit(_run_p2, hc) for hc in hot_centers]
+        done_p2 = 0
+        for fut in concurrent.futures.as_completed(futs2):
+            if check_cancel_fn:
+                check_cancel_fn()
+            n_m, pks = fut.result()
+            p2_msg_total += n_m
+            p2_peaks.extend(pks)
+            done_p2 += 1
+            if progress_cb:
+                try:
+                    progress_cb(f"Pass 2 zoomed region {done_p2}/{len(hot_centers)} ({p2_msg_total:,} msgs)")
+                except Exception:
+                    pass
+
+    pass2_sec = round(time.time() - t_p2, 2)
+
+    # Deduplicate merged peaks across overlapping hot windows (>= 90s apart)
+    if preset == "meme":
+        p2_peaks.sort(key=lambda p: (int(p.get("laughter_reactors", 0)) * 1.6 + float(p.get("weighted_chat_score", 0.0)) * 0.5, float(p.get("chat_score", 0.0))), reverse=True)
+    else:
+        p2_peaks.sort(key=lambda p: float(p.get("chat_score", 0.0)), reverse=True)
+
+    dedup: list[dict] = []
+    for pk in p2_peaks:
+        if all(abs(float(pk["t"]) - float(ex["t"])) >= 90.0 for ex in dedup):
+            dedup.append(pk)
+
+    merged = merge_comment_timestamps(dedup, comment_timestamps or [], scan_start, scan_end)
+    if preset == "meme":
+        merged.sort(
+            key=lambda p: (
+                float(p.get("laughter_reactors", 0)) * 1.6
+                + float(p.get("weighted_chat_score", 0.0)) * 0.5
+                + float(p.get("comment_boost", 0.0)) * 0.6,
+                float(p.get("chat_score", 0.0)),
+            ),
+            reverse=True,
+        )
+    if log_fn:
+        log_fn(
+            f"  Two-pass chat done in {pass1_sec + pass2_sec:.1f}s "
+            f"(Pass 1: {len(grid)}×60s={p1_msg_total:,} msgs in {pass1_sec:.1f}s | "
+            f"Pass 2: {len(hot_centers)} regions={p2_msg_total:,} msgs in {pass2_sec:.1f}s -> {len(merged)} peak(s))."
+        )
+    return {
+        "status": "analyzed" if merged else "low_activity",
+        "status_message": (
+            f"Two-pass InnerTube chat ({len(grid)} samples, {len(hot_centers)} hot regions, {p1_msg_total + p2_msg_total:,} msgs): "
+            f"detected {len(merged)} peak(s)."
+        ),
+        "message_count": p1_msg_total + p2_msg_total,
+        "pass1_samples": len(grid),
+        "pass1_messages": p1_msg_total,
+        "pass2_regions": len(hot_centers),
+        "pass2_messages": p2_msg_total,
+        "hot_regions": hot_centers,
+        "pass1_sec": pass1_sec,
+        "pass2_sec": pass2_sec,
+        "peaks": merged,
+    }
